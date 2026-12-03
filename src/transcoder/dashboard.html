@@ -373,10 +373,23 @@ function toast(msg, kind) {
   setTimeout(() => el.remove(), 4000);
 }
 
+// Every request gets a deadline. A hung request would otherwise hold one of
+// the browser's 6 connections to this host forever, and a few of those are
+// enough to leave the whole page stuck on "connecting…".
+const FETCH_TIMEOUT_MS = 12000;
 async function fetchJSON(url, opts) {
-  const r = await fetch(url, opts);
-  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-  return r.json();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), (opts && opts.timeoutMs) || FETCH_TIMEOUT_MS);
+  try {
+    const r = await fetch(url, { ...(opts || {}), signal: ctrl.signal });
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+    return await r.json();
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(`${url}: no answer in ${Math.round(((opts && opts.timeoutMs) || FETCH_TIMEOUT_MS) / 1000)}s`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 async function safeFetch(url, opts) {
   try { return await fetchJSON(url, opts); } catch (e) { return { _error: e.message }; }
@@ -1232,7 +1245,15 @@ async function restartDaemon() {
 }
 
 // ---------- main loop ----------
+// One refresh at a time: when the daemon is slow, a new round every 3s on
+// top of unanswered ones only piles more work on it.
+let _tickBusy = false;
 async function tick() {
+  if (_tickBusy) return;
+  _tickBusy = true;
+  try { await tickOnce(); } finally { _tickBusy = false; }
+}
+async function tickOnce() {
   const [s, j, a, lg, st] = await Promise.all([
     safeFetch('/api/status'),
     safeFetch('/api/jobs?limit=20'),
@@ -1257,15 +1278,16 @@ async function tick() {
   // Lighthouse — refreshed at the same 6s cadence so a stuck pipeline
   // turns red within seconds. Cheap endpoint (a couple of indexed
   // SUM() queries), no need to throttle.
-  renderLighthouse();
+  const lighthouseDone = renderLighthouse();
   renderStats(st);
   // Projection first so the storage card can read window._lastProjection
   // and overlay the "after backlog" tick on its own progress bar.
   // Throttled to one fetch every 30s — the underlying data only changes
   // when census or jobs complete, both rare events.
+  let projectionDone = null;
   if (!window._lastProjectionAt || (Date.now() - window._lastProjectionAt) > 30000) {
     window._lastProjectionAt = Date.now();
-    renderProjection().finally(() => renderDropboxStorage(s));
+    projectionDone = renderProjection().finally(() => renderDropboxStorage(s));
   } else {
     renderDropboxStorage(s);
   }
@@ -1276,6 +1298,8 @@ async function tick() {
   renderJobs(j);
   renderStateTable(s);
   renderLog(lg);
+  // Hold the refresh slot until these side fetches settle too.
+  await Promise.allSettled([lighthouseDone, projectionDone]);
 }
 
 function renderLanCard(s) {

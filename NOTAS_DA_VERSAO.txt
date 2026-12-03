@@ -2,6 +2,33 @@
                     HEAVYDROPS TRANSCODER - NOTAS DA VERSÃO
 ================================================================================
 
+Versão: 8.5.1
+Data: 03/12/2026
+--------------------------------------------------------------------------------
+
+Dashboard não trava mais em "connecting…"
+
+  [FIX] O pedido de status do dashboard chamava a API do Dropbox pra mostrar
+        o espaço usado. Com a rede ou o Dropbox instáveis, essa chamada
+        ficava minutos em retentativa, e a falha não era guardada: cada
+        atualização (a cada 3s) tentava de novo. Os pedidos empilhavam,
+        ocupavam as 6 conexões do navegador e a página ficava presa em
+        "connecting… / Fetching daemon status…". Agora o espaço do Dropbox
+        é atualizado em segundo plano, uma tentativa a cada 5 min, e o
+        status responde na hora (o card de espaço mostra o último valor
+        conhecido). Teste com Dropbox travado: status de 60s pra 0,4s.
+  [FIX] O painel do log lia o transcoder.log INTEIRO a cada 3s pra mostrar
+        200 linhas — e o arquivo nunca era rotacionado, crescendo desde a
+        instalação. Agora lê só o fim do arquivo. Memória do daemon no teste
+        de carga: de ~980 MB pra ~110 MB.
+  [FIX] transcoder.log agora rotaciona a cada 50 MB e guarda 5 arquivos
+        antigos (transcoder.log.1 … .5). O log gigante atual vira o .1 na
+        primeira rotação e sai sozinho depois de 5 rotações.
+  [FIX] Dashboard: cada pedido tem prazo de 12s e uma atualização só começa
+        quando a anterior terminou, então um daemon lento não acumula fila.
+
+================================================================================
+
 Versão: 8.5.0
 Data: 28/09/2026
 --------------------------------------------------------------------------------

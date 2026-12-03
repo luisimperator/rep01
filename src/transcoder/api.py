@@ -145,6 +145,7 @@ class ApiServer:
         self._storage_cache_at: float = 0.0
         self._storage_cache_ttl_sec: float = 300.0
         self._storage_cache_lock = threading.Lock()
+        self._storage_refreshing = False
 
     def start(self) -> None:
         if not self.config.api.enabled:
@@ -629,9 +630,19 @@ def _metrics_payload(api: ApiServer) -> dict:
 
 
 def _dropbox_storage_snapshot(api: ApiServer) -> dict | None:
-    """Cached Dropbox space usage. None when daemon has no Dropbox client
-    or the call failed. Cache TTL is 5 min — usage moves slowly enough
-    that hammering Dropbox on every dashboard refresh would be wasteful.
+    """Cached Dropbox space usage — NEVER blocks the caller.
+
+    /api/status and /api/projection are what take the dashboard out of
+    "connecting…", so they must not wait on the network. Before v8.5.1 a
+    stale cache made the request itself call users_get_space_usage, whose
+    SDK timeout/retries can hang for minutes when Dropbox or the link
+    misbehaves — and failures weren't cached, so every 3s poll hung again
+    and the browser's 6 connections per host filled up with them.
+
+    Now the request serves whatever is cached (stale is fine; None before
+    the first success) and, when the cache is older than the TTL, starts
+    ONE background refresh. Failures are remembered for the same TTL so a
+    broken link costs one attempt per 5 minutes, not one per poll.
     """
     target_tb = float(getattr(api.config, "storage_target_tb", 0.0) or 0.0)
     target_bytes = int(target_tb * (1024 ** 4))
@@ -639,40 +650,53 @@ def _dropbox_storage_snapshot(api: ApiServer) -> dict | None:
     now = time.time()
     with api._storage_cache_lock:
         cached = api._storage_cache
-        cache_age = now - api._storage_cache_at
-        if cached is not None and cache_age < api._storage_cache_ttl_sec:
-            return {
-                **cached,
-                "target_bytes": target_bytes,
-                "target_tb": target_tb,
-                "cached_at": api._storage_cache_at,
-            }
+        cached_at = api._storage_cache_at
+        stale = (now - cached_at) >= api._storage_cache_ttl_sec
+        refreshing = api._storage_refreshing
+        if stale and not refreshing:
+            api._storage_refreshing = True
+            start_refresh = True
+        else:
+            start_refresh = False
 
-    dropbox = getattr(getattr(api, "daemon", None), "dropbox", None)
-    if dropbox is None:
+    if start_refresh:
+        threading.Thread(
+            target=_refresh_dropbox_storage, args=(api,),
+            name="dropbox-storage-refresh", daemon=True,
+        ).start()
+
+    if cached is None:
         return None
-    try:
-        usage = dropbox.get_space_usage()
-    except Exception as e:
-        logger.warning(f"dropbox_storage: get_space_usage failed: {e}")
-        return None
-
-    snap = {
-        "used_bytes": int(usage.get("used") or 0),
-        "allocated_bytes": int(usage.get("allocated") or 0) or None,
-        "team_used_bytes": int(usage.get("team_used") or 0) or None,
-        "allocation_type": usage.get("allocation_type"),
-    }
-    with api._storage_cache_lock:
-        api._storage_cache = snap
-        api._storage_cache_at = now
-
     return {
-        **snap,
+        **cached,
         "target_bytes": target_bytes,
         "target_tb": target_tb,
-        "cached_at": now,
+        "cached_at": cached_at,
     }
+
+
+def _refresh_dropbox_storage(api: ApiServer) -> None:
+    snap = None
+    try:
+        dropbox = getattr(getattr(api, "daemon", None), "dropbox", None)
+        if dropbox is not None:
+            usage = dropbox.get_space_usage()
+            snap = {
+                "used_bytes": int(usage.get("used") or 0),
+                "allocated_bytes": int(usage.get("allocated") or 0) or None,
+                "team_used_bytes": int(usage.get("team_used") or 0) or None,
+                "allocation_type": usage.get("allocation_type"),
+            }
+    except Exception as e:
+        logger.warning(f"dropbox_storage: get_space_usage failed: {e}")
+    finally:
+        with api._storage_cache_lock:
+            # Success replaces the value; failure keeps the last good one.
+            # Either way the clock restarts, so the next attempt waits a TTL.
+            if snap is not None:
+                api._storage_cache = snap
+            api._storage_cache_at = time.time()
+            api._storage_refreshing = False
 
 
 def _disk_snapshot(api: ApiServer) -> dict:
@@ -706,7 +730,12 @@ def _active_payload(api: ApiServer) -> dict:
 
 
 def _log_payload(api: ApiServer, qs: dict[str, list[str]]) -> dict:
-    """Tail of the daemon log file. Capped at 2000 lines to keep payloads small."""
+    """Tail of the daemon log file. Capped at 2000 lines to keep payloads small.
+
+    Reads only the end of the file (bounded bytes), never the whole thing:
+    before v8.5.1 every 3s poll read the entire, never-rotated log — months
+    of progress lines, hundreds of MB — into memory just to keep 200 lines.
+    """
     try:
         n = max(1, min(2000, int((qs.get("lines") or ["200"])[0])))
     except ValueError:
@@ -716,19 +745,37 @@ def _log_payload(api: ApiServer, qs: dict[str, list[str]]) -> dict:
     lines: list[str] = []
     if log_file.exists():
         try:
-            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                # Read the whole file — modest size given daily rotation in
-                # practice; cheap enough for a 3s polling dashboard.
-                lines = f.readlines()[-n:]
+            lines = _tail_lines(log_file, n)
         except OSError as e:
             return {"ok": False, "error": str(e), "lines": []}
 
     return {
         "ok": True,
         "log_file": str(log_file),
-        "lines": [ln.rstrip("\n") for ln in lines],
+        "lines": lines,
         "count": len(lines),
     }
+
+
+# Generous per-line budget: progress lines are ~150 bytes, tracebacks longer.
+_TAIL_BYTES_PER_LINE = 1024
+_TAIL_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _tail_lines(path: Path, n: int) -> list[str]:
+    """Last `n` lines of `path`, reading at most a few MB from its end."""
+    budget = min(_TAIL_MAX_BYTES, max(64 * 1024, n * _TAIL_BYTES_PER_LINE))
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - budget))
+        data = f.read()
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    # Drop the partial first line when we started mid-file.
+    if size > budget and lines:
+        lines = lines[1:]
+    return lines[-n:]
 
 
 def _stats_payload(api: ApiServer) -> dict:

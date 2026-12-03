@@ -69,6 +69,11 @@ logger = logging.getLogger(__name__)
 RESTART_EXIT_CODE = 42
 
 
+# transcoder.log rotation: 50 MB per file, 5 old files kept (~300 MB max).
+LOG_MAX_BYTES = 50 * 1024 * 1024
+LOG_BACKUP_COUNT = 5
+
+
 def setup_logging(verbose: bool = False, log_file: Path | None = None) -> None:
     """Configure logging with Rich handler."""
     level = logging.DEBUG if verbose else logging.INFO
@@ -86,7 +91,15 @@ def setup_logging(verbose: bool = False, log_file: Path | None = None) -> None:
         log_file.parent.mkdir(parents=True, exist_ok=True)
         # On Windows, FileHandler's default encoding is the local code page
         # (cp1252). Force UTF-8 so non-ASCII Dropbox paths don't crash logging.
-        file_handler = logging.FileHandler(log_file, encoding='utf-8')
+        # Rotates at LOG_MAX_BYTES (v8.5.1): the plain FileHandler grew forever
+        # (months of progress lines), and everything that tails the log paid
+        # for it. A failed rename on Windows (file briefly open elsewhere) is
+        # reported by logging and retried on the next record — never fatal.
+        from logging.handlers import RotatingFileHandler
+        file_handler = RotatingFileHandler(
+            log_file, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT,
+            encoding='utf-8',
+        )
         file_handler.setFormatter(
             logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
         )
