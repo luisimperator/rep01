@@ -1253,17 +1253,31 @@ async function tick() {
   _tickBusy = true;
   try { await tickOnce(); } finally { _tickBusy = false; }
 }
+// Last good /api/status. A slow answer (machine busy, Premiere rendering)
+// is NOT a dead daemon: keep showing the last snapshot and say "slow".
+let _lastStatus = null, _lastStatusAt = 0;
+function isTimeout(err) { return typeof err === 'string' && err.includes('no answer in'); }
 async function tickOnce() {
-  const [s, j, a, lg, st] = await Promise.all([
-    safeFetch('/api/status'),
+  const [sRaw, j, a, lg, st] = await Promise.all([
+    safeFetch('/api/status', { timeoutMs: 30000 }),
     safeFetch('/api/jobs?limit=20'),
     safeFetch('/api/active'),
     safeFetch('/api/log?lines=200'),
     safeFetch('/api/stats'),
   ]);
 
+  let s = sRaw;
+  const slow = !!(sRaw._error && isTimeout(sRaw._error) && _lastStatus);
+  if (!sRaw._error) {
+    _lastStatus = sRaw; _lastStatusAt = Date.now();
+  } else if (slow) {
+    s = _lastStatus;
+  }
   const online = !s._error;
-  if (online) {
+  if (slow) {
+    const ago = Math.round((Date.now() - _lastStatusAt) / 1000);
+    setHealth(false, `Daemon slow to answer (machine busy) · showing data from ${ago}s ago`);
+  } else if (online) {
     setHealth(true, `Daemon online · v${s.update.current_version} · up ${s.uptime_human}`);
     document.getElementById('banner-area').innerHTML = s.update.update_available
       ? `<div class="card" style="background:#3a2e15;border-color:#7a5e2a;color:#fcd682;">Update available: <b>${escapeHtml(s.update.latest_tag)}</b>. Run <code>hd update</code>.</div>`

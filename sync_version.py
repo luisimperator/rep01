@@ -43,6 +43,19 @@ def set_version_in_pyproject(version: str) -> bool:
 # Files to sync: (path, regex_pattern, replacement_template)
 SYNC_TARGETS = [
     (
+        # Package version: what incident reports and the updater fall back to.
+        # Was never synced, so reports said "8.0.0" long after 8.5.x shipped.
+        "src/transcoder/__init__.py",
+        r'^(__version__\s*=\s*")[^"]+"',
+        r'\g<1>{version}"',
+    ),
+    (
+        # GUI module docstring header ("HeavyDrops Transcoder vX.Y.Z").
+        "transcoder_gui.py",
+        r"^(HeavyDrops Transcoder v)\d+\.\d+\.\d+",
+        r"\g<1>{version}",
+    ),
+    (
         "transcoder_gui.py",
         r'^(VERSION\s*=\s*")[^"]+"',
         r'\g<1>{version}"',

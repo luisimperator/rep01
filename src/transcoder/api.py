@@ -513,13 +513,34 @@ def _pause_duration_sec(qs: dict[str, list[str]]) -> float | None:
 
 # ---------------------------------------------------------------- payload util
 
+# A status answer slower than this gets its per-part timings logged, so the
+# next log shows WHERE the time went instead of only "the page hung".
+_SLOW_STATUS_SEC = 3.0
+
+
 def _status_payload(api: ApiServer) -> dict:
-    stats = api.db.get_stats()
-    update = read_update_status(api.db)
-    scan_state = api.db.get_scan_state(api.config.dropbox_root)
-    depths = api.dispatcher.queue_depths()
-    disk = _disk_snapshot(api)
-    dropbox_storage = _dropbox_storage_snapshot(api)
+    timings: dict[str, float] = {}
+    t0 = t = time.perf_counter()
+
+    def lap(name: str) -> None:
+        nonlocal t
+        now = time.perf_counter()
+        timings[name] = round(now - t, 3)
+        t = now
+
+    stats = api.db.get_stats(); lap("db_stats")
+    update = read_update_status(api.db); lap("update_status")
+    scan_state = api.db.get_scan_state(api.config.dropbox_root); lap("scan_state")
+    depths = api.dispatcher.queue_depths(); lap("queue_depths")
+    disk = _disk_snapshot(api); lap("disk")
+    dropbox_storage = _dropbox_storage_snapshot(api); lap("dropbox_storage")
+    lan_addresses = _enumerate_lan_addresses(api.config.api.port); lap("lan_addresses")
+    total = time.perf_counter() - t0
+    if total > _SLOW_STATUS_SEC:
+        logger.warning(
+            "api: /api/status took %.1fs — %s", total,
+            ", ".join(f"{k}={v:.2f}s" for k, v in timings.items()),
+        )
 
     uptime_sec = max(0.0, time.time() - api.started_at_epoch)
     state_counts = stats.get("state_counts", {})
@@ -538,7 +559,7 @@ def _status_payload(api: ApiServer) -> dict:
             # to authorized callers — by the time they're hitting this
             # payload they've already passed the auth check.
             "access_token": api.config.api.access_token or None,
-            "lan_addresses": _enumerate_lan_addresses(api.config.api.port),
+            "lan_addresses": lan_addresses,
         },
         "scan": {
             "dropbox_root": scan_state.dropbox_root,
@@ -1627,11 +1648,26 @@ def _reorganize_status_payload(api: ApiServer) -> dict:
     return {"ok": True, "run": run.to_dict() if run else None}
 
 
+_LAN_CACHE: dict = {"at": 0.0, "ips": []}
+_LAN_CACHE_TTL_SEC = 600.0
+
+
 def _enumerate_lan_addresses(port: int) -> list[str]:
-    """Enumerate the IPv4 LAN addresses for this host so the dashboard can
-    show 'http://192.168.x.y:9123/' to copy on another device. Filters out
-    loopback. Returns a list, possibly empty if the host has no usable
-    LAN-facing NIC."""
+    """LAN URLs for the dashboard's share card, cached for 10 minutes.
+
+    Resolving the host's own name can stall for seconds on machines with
+    VPN / WSL / Hyper-V adapters; it ran on every 3s status poll before
+    v8.5.2. The addresses hardly ever change.
+    """
+    now = time.time()
+    if now - _LAN_CACHE["at"] > _LAN_CACHE_TTL_SEC:
+        _LAN_CACHE["ips"] = _resolve_lan_ips()
+        _LAN_CACHE["at"] = now
+    return [f"http://{ip}:{port}/" for ip in _LAN_CACHE["ips"]]
+
+
+def _resolve_lan_ips() -> list[str]:
+    """IPv4 addresses of this host's names, loopback filtered out."""
     import socket
     addrs: list[str] = []
     try:
@@ -1644,8 +1680,7 @@ def _enumerate_lan_addresses(port: int) -> list[str]:
                 addrs.append(ip)
     except OSError:
         pass
-    # Build URLs
-    return [f"http://{ip}:{port}/" for ip in addrs]
+    return addrs
 
 
 def _kill_all_ffmpeg() -> int:
@@ -1896,7 +1931,23 @@ def _lighthouse_payload(api: ApiServer) -> dict:
     headline = "All systems go"
     detail = ""
 
-    if uptime_sec < 600:
+    paused = False
+    try:
+        paused = bool(api.dispatcher.is_paused())
+        pause_left = api.dispatcher.pause_remaining_sec()
+    except Exception:
+        pause_left = None
+
+    if paused:
+        # Paused on purpose (editing, night mode): queued jobs sit "in
+        # flight" and nothing finishes — that is not a stuck pipeline.
+        status = "yellow"
+        headline = "Paused"
+        detail = (
+            f"Resumes by itself in {_human_duration(pause_left)}."
+            if pause_left else "Click Resume to continue processing."
+        )
+    elif uptime_sec < 600:
         status = "yellow"
         mins = int(uptime_sec / 60)
         headline = "Warming up"
