@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING
 
@@ -510,6 +510,10 @@ class JobDispatcher(threading.Thread):
         # queue, even past a full queue, ignoring folder priority and the
         # sticky folder (which they never claim).
         self._admit_priority(q, states, kind, watch_root)
+        # Then downloads that already have a partial on disk: finish what was
+        # started before starting anything new (v8.5.3).
+        if q is self.download_q:
+            self._admit_resumable(q, watch_root)
 
         free = q.maxsize - q.qsize()
         if free <= 0:
@@ -629,6 +633,79 @@ class JobDispatcher(threading.Thread):
                         "dispatcher: priority job %s queued ahead of the "
                         "backlog: %s", job.id, job.dropbox_path,
                     )
+
+    # How often the staging folder is re-listed for kept partials.
+    _RESUMABLE_TTL_SEC = 30.0
+
+    def _resumable_job_ids(self) -> dict[int, int]:
+        """{job_id: partial_bytes} for staging dirs holding a *.partial.
+
+        Partials survive every pause, night window and fast-lane yield. Each
+        one is disk space already spent; when the dispatcher kept starting
+        NEW files instead, they piled up until free space fell under the disk
+        budget's floor and every download stalled for good.
+        """
+        now = time.monotonic()
+        cache = getattr(self, "_resumable_cache", None)
+        if cache is not None and now - cache[0] < self._RESUMABLE_TTL_SEC:
+            return cache[1]
+        found: dict[int, int] = {}
+        staging = getattr(self.config, "local_staging_dir", None)
+        try:
+            for d in Path(staging).iterdir() if staging else []:
+                if not d.is_dir() or not d.name.startswith("job_"):
+                    continue
+                try:
+                    job_id = int(d.name.split("_", 1)[1])
+                except (ValueError, IndexError):
+                    continue
+                for f in d.iterdir():
+                    if f.name.endswith(".partial"):
+                        found[job_id] = found.get(job_id, 0) + f.stat().st_size
+        except OSError:
+            pass
+        self._resumable_cache = (now, found)
+        return found
+
+    def _admit_resumable(self, q: JobQueue, watch_root: str | None) -> None:
+        partials = self._resumable_job_ids()
+        if not partials:
+            return
+        free = q.maxsize - q.qsize()
+        if free <= 0:
+            return
+        root = (watch_root or "").rstrip("/")
+        jobs = []
+        for job_id in partials:
+            job = self.db.get_job(job_id)
+            if job is None or job.state not in DOWNLOAD_STATES:
+                continue
+            if root and not (job.dropbox_path == root
+                             or job.dropbox_path.startswith(root + "/")):
+                continue
+            jobs.append(job)
+        # Closest to done first: it frees its slot (and, once transcoded and
+        # uploaded, its disk space) soonest.
+        jobs.sort(key=lambda j: int(j.dropbox_size or 0) - partials.get(j.id, 0))
+        with self._active_lock:
+            for job in jobs:
+                if free <= 0:
+                    break
+                if job.id in self._active_set:
+                    continue
+                try:
+                    q.put_nowait(job)
+                except Full:
+                    break
+                self._active_set.add(job.id)
+                if self._job_is_priority(job):
+                    self._priority_ids.add(job.id)
+                    self._priority_keys[job.id] = recency_key(job)
+                free -= 1
+                logger.info(
+                    "dispatcher: resuming job %s first — %.2f GB already on disk",
+                    job.id, partials.get(job.id, 0) / (1024 ** 3),
+                )
 
     def _apply_sticky_folder(self, sorted_candidates: list[Job]) -> list[Job]:
         """Filter candidates down to the current sticky folder.

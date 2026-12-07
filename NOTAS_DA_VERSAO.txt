@@ -2,29 +2,6 @@
                     HEAVYDROPS TRANSCODER - NOTAS DA VERSÃO
 ================================================================================
 
-Versão: 8.5.2
-Data: 07/12/2026
---------------------------------------------------------------------------------
-
-Dashboard honesto quando a máquina está ocupada
-
-  [FIX] Status lento não é mais "Daemon unreachable": quando o status
-        demora (máquina ocupada, Premiere aberto), o painel mantém os
-        últimos dados e mostra "Daemon slow to answer · showing data from
-        Xs ago". O prazo do status subiu de 12s pra 30s.
-  [FIX] Com o pipeline pausado, o card do topo diz "Paused" e quanto falta
-        pra voltar, em vez de "Long transcode in progress / nada terminou
-        em 6h".
-  [FIX] O endereço de rede da máquina (card de acesso pela LAN) é lido uma
-        vez a cada 10 min em vez de a cada atualização do painel.
-  [DIAG] Status que passa de 3s grava no log o tempo de cada parte
-        (banco, disco, Dropbox, rede), pra causa aparecer no próximo log.
-  [FIX] A versão do pacote acompanha as outras: relatórios de incidente
-        diziam "8.0.0" desde a 8.0. O sync_version.py agora também
-        atualiza o __init__.py e o cabeçalho do transcoder_gui.py.
-
-================================================================================
-
 Versão: 8.5.1
 Data: 03/12/2026
 --------------------------------------------------------------------------------

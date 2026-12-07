@@ -513,6 +513,33 @@ def _pause_duration_sec(qs: dict[str, list[str]]) -> float | None:
 
 # ---------------------------------------------------------------- payload util
 
+# Job-count totals change slowly; recounting the whole jobs table on every
+# 3s poll took 3-10s on HEAVY7 (log of 2026-12-07). Serve a cached copy and
+# let ONE request at a time refresh it.
+_DB_STATS_TTL_SEC = 60.0
+_db_stats_lock = threading.Lock()
+_db_stats_cache: dict = {"at": 0.0, "value": None, "refreshing": False}
+
+
+def _cached_db_stats(api: "ApiServer") -> dict:
+    now = time.time()
+    with _db_stats_lock:
+        value = _db_stats_cache["value"]
+        fresh = value is not None and now - _db_stats_cache["at"] < _DB_STATS_TTL_SEC
+        if fresh or (value is not None and _db_stats_cache["refreshing"]):
+            return value
+        _db_stats_cache["refreshing"] = True
+    try:
+        value = api.db.get_stats()
+        with _db_stats_lock:
+            _db_stats_cache["value"] = value
+            _db_stats_cache["at"] = time.time()
+        return value
+    finally:
+        with _db_stats_lock:
+            _db_stats_cache["refreshing"] = False
+
+
 # A status answer slower than this gets its per-part timings logged, so the
 # next log shows WHERE the time went instead of only "the page hung".
 _SLOW_STATUS_SEC = 3.0
@@ -528,7 +555,7 @@ def _status_payload(api: ApiServer) -> dict:
         timings[name] = round(now - t, 3)
         t = now
 
-    stats = api.db.get_stats(); lap("db_stats")
+    stats = _cached_db_stats(api); lap("db_stats")
     update = read_update_status(api.db); lap("update_status")
     scan_state = api.db.get_scan_state(api.config.dropbox_root); lap("scan_state")
     depths = api.dispatcher.queue_depths(); lap("queue_depths")
