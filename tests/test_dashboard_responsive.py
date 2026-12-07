@@ -197,6 +197,8 @@ class TestSlowStatusIsLogged:
         a.started_at_epoch = time.time()
         a.db.get_stats.side_effect = lambda: time.sleep(0.2) or {}
         monkeypatch.setattr(api_mod, "_SLOW_STATUS_SEC", 0.1)
+        monkeypatch.setattr(api_mod, "_db_stats_cache",
+                            {"at": 0.0, "value": None, "refreshing": False})
         monkeypatch.setattr(api_mod, "read_update_status", lambda db: MagicMock())
         monkeypatch.setattr(api_mod, "_disk_snapshot", lambda a: {})
         monkeypatch.setattr(api_mod, "_dropbox_storage_snapshot", lambda a: None)

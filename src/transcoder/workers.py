@@ -316,9 +316,18 @@ class DownloadWorker(BaseWorker):
 
         # Block until staging has room. On stop_event, bail cleanly and let the
         # dispatcher re-enqueue the job on next refill (state is still NEW).
+        # A resumed download only needs the bytes it is still missing: the
+        # partial already sits on disk and is already out of the free space.
+        # Reserving the full size double-counted it, so every kept partial
+        # made its own job harder to finish (v8.5.3).
         if self.disk_budget is not None and self.disk_budget.enabled:
+            partial_path = input_path.with_suffix(input_path.suffix + '.partial')
+            try:
+                have = partial_path.stat().st_size if partial_path.exists() else 0
+            except OSError:
+                have = 0
             granted = self.disk_budget.wait_for_slot(
-                job.id, job.dropbox_size, self.stop_event
+                job.id, max(0, int(job.dropbox_size or 0) - have), self.stop_event
             )
             if not granted:
                 logger.info(f"[{self.name}] Aborting job {job.id}: shutting down")
