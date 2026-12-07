@@ -171,3 +171,67 @@ class TestLogRotation:
                 h.close()
             for h in before:
                 root.addHandler(h)
+
+
+# --- v8.5.2 ------------------------------------------------------------------
+
+class TestLanAddressCache:
+    def test_resolved_once_per_ttl(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(api_mod, "_resolve_lan_ips",
+                            lambda: calls.append(1) or ["192.168.0.7"])
+        monkeypatch.setattr(api_mod, "_LAN_CACHE", {"at": 0.0, "ips": []})
+        for _ in range(50):
+            urls = api_mod._enumerate_lan_addresses(9123)
+        assert urls == ["http://192.168.0.7:9123/"]
+        assert len(calls) == 1
+
+
+class TestSlowStatusIsLogged:
+    def test_breakdown_logged_when_slow(self, monkeypatch, caplog):
+        a = MagicMock()
+        a.config.dropbox_root = "/HeavyDrops"
+        a.config.api.port = 9123
+        a.config.api.bind = "127.0.0.1"
+        a.config.api.access_token = ""
+        a.started_at_epoch = time.time()
+        a.db.get_stats.side_effect = lambda: time.sleep(0.2) or {}
+        monkeypatch.setattr(api_mod, "_SLOW_STATUS_SEC", 0.1)
+        monkeypatch.setattr(api_mod, "read_update_status", lambda db: MagicMock())
+        monkeypatch.setattr(api_mod, "_disk_snapshot", lambda a: {})
+        monkeypatch.setattr(api_mod, "_dropbox_storage_snapshot", lambda a: None)
+        monkeypatch.setattr(api_mod, "_enumerate_lan_addresses", lambda p: [])
+        with caplog.at_level(logging.WARNING, logger=api_mod.logger.name):
+            api_mod._status_payload(a)
+        msg = " ".join(r.getMessage() for r in caplog.records)
+        assert "/api/status took" in msg and "db_stats=0.2" in msg
+
+
+class TestVersionSync:
+    def test_package_version_is_synced(self):
+        root = Path(__file__).parent.parent
+        sys.path.insert(0, str(root))
+        import importlib
+
+        import sync_version
+        importlib.reload(sync_version)
+        targets = [t[0] for t in sync_version.SYNC_TARGETS]
+        assert "src/transcoder/__init__.py" in targets
+        assert sync_version.check_sync() == []
+
+
+class TestLighthouseWhilePaused:
+    def test_paused_reads_paused_not_stuck(self):
+        a = MagicMock()
+        a.config.dropbox_root = "/HeavyDrops"
+        a.started_at_epoch = time.time() - 86400
+        a.db.get_savings_stats.return_value = {"input_bytes": 0, "jobs": 0}
+        a.db.get_folder_census_totals.return_value = {"pending_bytes": 10**13}
+        a.db.get_earliest_done_at.return_value = None
+        a.dispatcher.queue_depths.return_value = {"active": 36}
+        a.dispatcher.is_paused.return_value = True
+        a.dispatcher.pause_remaining_sec.return_value = 3 * 3600 + 33 * 60
+        a.daemon.last_scan_error = None
+        out = api_mod._lighthouse_payload(a)
+        assert out["headline"] == "Paused" and out["status"] == "yellow"
+        assert "3h" in out["detail"]
