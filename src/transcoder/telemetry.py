@@ -192,6 +192,18 @@ class StatusPublisher(threading.Thread):
             lines.append(f"- marked corrupt, by reason: `{why or 'none'}`")
         except Exception:
             pass
+        try:
+            tally = json.loads(self.db.get_setting("corrupt_recheck.tally") or "{}")
+            if tally:
+                lines.append(f"- second look at unreadable videos: `{sum(tally.values())} opened`: "
+                             + ", ".join(f"`{k}={v}`" for k, v in sorted(tally.items())))
+        except Exception:
+            pass
+        try:
+            lines.append("- transparent and master .mov, past conversions: "
+                         + ", ".join(f"`{k}={v}`" for k, v in self.db.alpha_history().items()))
+        except Exception:
+            pass
         lines.extend(self._staging_lines())
         lines.extend(self._worker_lines())
         lines.extend(self._update_lines())

@@ -32,6 +32,7 @@ from .utils import (
     is_video_file,
     is_youtube_download,
     matches_exclude_pattern,
+    path_is_alpha_mov,
 )
 
 if TYPE_CHECKING:
@@ -526,6 +527,10 @@ class Scanner:
 
         if matches_exclude_pattern(path, self.config.exclude_patterns):
             logger.debug(f"Skipping (excluded pattern): {path}")
+            return 'skipped_excluded'
+
+        if path_is_alpha_mov(path):
+            logger.debug(f"Skipping (transparent .mov): {path}")
             return 'skipped_excluded'
 
         if is_youtube_download(path):

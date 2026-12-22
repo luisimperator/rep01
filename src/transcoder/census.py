@@ -41,6 +41,7 @@ from .database import Database
 from .utils import (
     SUBPROCESS_FLAGS,
     is_image_codec,
+    path_is_alpha_mov,
     is_in_h265_folder,
     is_partial_file,
     is_video_file,
@@ -169,7 +170,7 @@ def classify_file(
         return "ineligible"
     if matches_exclude_pattern(path, config.exclude_patterns):
         return "ineligible"
-    if is_youtube_download(path):
+    if is_youtube_download(path) or path_is_alpha_mov(path):
         return "ineligible"
     if size < config.min_size_bytes():
         return "ineligible"

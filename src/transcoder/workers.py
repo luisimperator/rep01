@@ -32,13 +32,15 @@ from .ffmpeg_builder import FFmpegCommand, FFmpegCommandBuilder
 from .prober import ProbeError, ProbeNotRun, ProbeResult, frame_count, probe_video, validate_output
 from .scanner import Scanner
 from .progress import REGISTRY
-from .verify import make_successor_check
+from .verify import make_successor_check, remote_has_alpha, without_alpha
 from .utils import (
     SUBPROCESS_FLAGS,
     format_bytes,
     format_duration,
     get_staging_paths,
     parse_ffmpeg_progress,
+    path_is_alpha_mov,
+    pix_fmt_has_alpha,
 )
 
 if TYPE_CHECKING:
@@ -156,6 +158,13 @@ class BaseWorker(threading.Thread):
                 self.dispatcher.mark_done(job.id)
 
         logger.info(f"Worker {self.name} stopped")
+
+    def _skip_alpha(self, job: Job) -> None:
+        logger.info(f"[{self.name}] Skipping (has transparency): {job.dropbox_path}")
+        self.db.update_job_state(
+            job.id, JobState.SKIPPED_EXCLUDED,
+            error_message="has transparency (alpha) — never transcoded",
+        )
 
     def _refresh(self, job: Job) -> Job | None:
         """The job as it is in the database now, or None if this stage has
@@ -295,6 +304,18 @@ class DownloadWorker(BaseWorker):
             self.db.update_job_state(
                 job.id, JobState.SKIPPED_EXCLUDED,
                 error_message="camera/NLE proxy (proxy folder or _Proxy filename) — never transcoded",
+            )
+            return
+
+        # Keyed cameras and graphics with a transparent background. The folder
+        # name settles most of them; any other .mov is opened on Dropbox first,
+        # which is far cheaper than downloading several GB to find out.
+        if job.dropbox_path.lower().endswith(".mov") and remote_has_alpha(
+            self.dropbox, self.config.ffprobe_path, job.dropbox_path,
+        ):
+            self._skip_alpha(job)
+            shutil.rmtree(
+                Path(self.config.local_staging_dir) / f"job_{job.id}", ignore_errors=True,
             )
             return
 
@@ -987,6 +1008,14 @@ class TranscodeWorker(BaseWorker):
                 input_codec=probe_result.video_info.codec_name,
                 error_message=f"image codec '{probe_result.video_info.codec_name}' is not real video",
             )
+            self._cleanup_staging(job)
+            return
+
+        # Our H.265 can't hold transparency: converting would only make a copy
+        # that must never take the original's place.
+        if (path_is_alpha_mov(job.dropbox_path)
+                or pix_fmt_has_alpha(probe_result.video_info.pix_fmt)):
+            self._skip_alpha(job)
             self._cleanup_staging(job)
             return
 
@@ -1983,7 +2012,10 @@ class UploadWorker(BaseWorker):
             return
 
         # Both gates passed — reorganize all pending pairs in this folder.
-        pairs = find_unreorganized_pairs_in_folder(self.dropbox, parent, layout)
+        pairs = without_alpha(
+            self.dropbox, self.config.ffprobe_path,
+            find_unreorganized_pairs_in_folder(self.dropbox, parent, layout),
+        )
         if not pairs:
             logger.info(
                 f"[{self.name}] Reorganize: nothing to do in {parent} "

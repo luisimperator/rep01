@@ -311,6 +311,10 @@ def reorganize_pair(
     feito_path = parent + '/' + layout.output_subdir + '/' + layout.feito_filename
     original_path = parent + '/' + name
 
+    from .utils import path_is_alpha_mov
+    if path_is_alpha_mov(original_path):
+        raise ValueError("original has transparency (alpha); never replaced")
+
     logger.info(f"reorganize: backing original up to {backup_path}")
     dropbox.create_folder(backup_dir)
     dropbox.move_file(original_path, backup_path, allow_overwrite=True)

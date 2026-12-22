@@ -28,7 +28,15 @@ jobs:
           python-version: "3.13"
       - name: Install ffmpeg
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+        # Um espelho lento do apt já segurou uma publicação: desiste em 2 min e
+        # tenta de novo.
+        run: |
+          get() {
+            sudo timeout 120 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update -qq &&
+            sudo timeout 120 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y -qq --no-install-recommends ffmpeg
+          }
+          get || get || get
+          ffmpeg -version | head -1
       - name: Install package
         run: python -m pip install -q -e . pytest pytest-timeout requests
       - name: Version numbers in sync

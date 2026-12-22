@@ -160,5 +160,6 @@ def test_daemon_boots_converts_and_answers(tmp_path, monkeypatch):
                 assert json.loads(r.read())["ok"] is True, route
         names = {t.name for t in threading.enumerate()}
         assert "self-health" in names and "cold-sweep" in names
+        assert "corrupt-recheck" in names
     finally:
         d.stop()

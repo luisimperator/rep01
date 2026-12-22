@@ -681,6 +681,16 @@ class Daemon:
             )
             self.cold_sweep.start()
             self.workers.append(self.cold_sweep)
+        # v8.6.2: second look at the videos once marked unreadable without a
+        # recorded reason.
+        if self.dropbox is not None:
+            from .recheck import CorruptRecheck
+            recheck = CorruptRecheck(
+                self.config, self.db, self.dropbox, self.stop_event,
+                dispatcher=self.dispatcher,
+            )
+            recheck.start()
+            self.workers.append(recheck)
         self.deep_scan = DeepScanWorker(
             self.config, self.db, self.dropbox, self.stop_event,
             dispatcher=self.dispatcher,
@@ -1595,6 +1605,7 @@ def reorganize_existing(
     --min-age-days days) are SKIPPED so active projects aren't disturbed.
     """
     from .reorganize import find_unreorganized_pairs, is_folder_settled, reorganize_pair
+    from .verify import without_alpha
 
     config_path = ctx.obj.get('config_path')
     verbose = ctx.obj.get('verbose', False)
@@ -1681,7 +1692,7 @@ def reorganize_existing(
     failed = 0
     for cand in ready:
         console.print(f"\n[cyan]{cand.parent}[/cyan]  ({len(cand.pairs)} pair(s))")
-        for pair in cand.pairs:
+        for pair in without_alpha(dropbox, config.ffprobe_path, cand.pairs):
             try:
                 reorganize_pair(
                     dropbox,

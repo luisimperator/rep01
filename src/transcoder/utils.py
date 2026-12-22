@@ -261,6 +261,29 @@ def path_is_proxy_filename(path: str) -> bool:
     return PurePosixPath(path).stem.lower().endswith("_proxy")
 
 
+_ALPHA_WORD = re.compile(r"(?:^|[^a-z])alpha(?:[^a-z]|$)")
+_ALPHA_PIX_FMTS = ("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya8", "ya16", "ayuv", "vuya")
+
+
+def path_is_alpha_mov(path: str) -> bool:
+    """True for a .mov named, or kept in a folder named, "alpha": keyed cameras
+    the editors export with a transparent background ("Cam alpha/cam 3.mov").
+
+    Our H.265 has no transparency, so converting one makes a useless file and
+    swapping it in would destroy the original. Only the file's own folder
+    counts: a client called Alpha still gets its footage converted.
+    """
+    p = PurePosixPath((path or "").lower())
+    return p.suffix == ".mov" and bool(
+        _ALPHA_WORD.search(p.stem) or _ALPHA_WORD.search(p.parent.name)
+    )
+
+
+def pix_fmt_has_alpha(pix_fmt: str | None) -> bool:
+    """True when ffprobe's pix_fmt carries a transparency channel."""
+    return (pix_fmt or "").lower().startswith(_ALPHA_PIX_FMTS)
+
+
 # Codecs that ffprobe reports for files that are technically images
 # wrapped in a movie container (After Effects exports, motion graphics
 # templates, etc). They're not real video and trying to transcode them
