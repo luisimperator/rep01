@@ -94,7 +94,7 @@ curl -X POST "http://127.0.0.1:9123/api/resume-downloads"
 - **Hardware Acceleration**: Automatic detection and use of Intel QuickSync (QSV), NVIDIA NVENC, or CPU fallback
 - **File Stability Detection**: Ensures files are fully synced before processing (multiple checks over time)
 - **Size Filtering**: Skip small files (< 6GB by default) to focus on large video files
-- **HEVC Detection**: Automatically skips files already encoded as HEVC
+- **HEVC Detection**: Automatically skips files already encoded as HEVC. Videos with nothing to convert (already HEVC, low bitrate, transparent) are found out on Dropbox, before the download
 - **Metadata Preservation**: Copies all metadata from input files (`-map_metadata 0`)
 - **Idempotent Processing**: Safe to restart, won't reprocess completed files
 - **Robust Error Handling**: Exponential backoff retries, job timeouts, automatic recovery

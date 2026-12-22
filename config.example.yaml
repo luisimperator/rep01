@@ -294,9 +294,10 @@ audio:
   bitrate_kbps: 192
   extensions: [".wav"]
 
-# Range-download N MB from the head/tail of each candidate before the full
-# download to detect natively-encoded H.265 files via ffprobe. When detected,
-# the full download is skipped and the job is marked SKIPPED_HEVC. 0 disables.
+# Videos larger than twice this many MB are opened on Dropbox before the
+# download (ffprobe reads a few MB), and not downloaded when there is nothing to
+# convert: already H.265, low bitrate, transparent, or an image in a video
+# container. 0 disables.
 preflight_hevc_probe_mb: 16
 # During a download, re-check the Dropbox rev every N MB to fast-fail if the
 # source is overwritten mid-transfer. The post-download rev check already

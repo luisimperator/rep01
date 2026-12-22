@@ -2,6 +2,29 @@
                     HEAVYDROPS TRANSCODER - NOTAS DA VERSÃO
 ================================================================================
 
+Versão: 8.7.1
+Data: 22/12/2026
+--------------------------------------------------------------------------------
+
+Não baixa mais o vídeo que não precisa de conversão
+
+  [FIX] Vídeos que já são H.265 eram baixados inteiros só pra descobrir isso:
+        77 seguidos num dia, perto de 150 GB. A checagem de antes do download
+        pegava 16 MB de cada ponta do arquivo, e um vídeo com o índice no fim
+        (câmeras, iPhone, a maioria dos exports) não abre a partir de um
+        pedaço solto. Agora o daemon lê o índice direto no Dropbox, esteja
+        onde estiver, gastando poucos MB.
+  [FIX] A mesma leitura já descobre o vídeo de bitrate baixo, o com
+        transparência e a imagem dentro de um vídeo, que antes também só
+        apareciam depois do download. As regras são as mesmas de sempre,
+        aplicadas mais cedo. Se a leitura falhar, baixa e decide depois.
+  [FIX] Quem não precisa de conversão não espera mais por espaço em disco, e
+        um download retomado não repete a checagem.
+  [FEATURE] O relatório mostra quantos vídeos e quantos GB deixaram de ser
+        baixados.
+
+================================================================================
+
 Versão: 8.7.0
 Data: 22/12/2026
 --------------------------------------------------------------------------------

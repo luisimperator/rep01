@@ -66,7 +66,7 @@ class TestRealFiles:
         assert ask("missing.mov") is None
 
     def _download(self, rig, path):  # noqa: F811
-        job = rig.db.create_job(path, "r1", 100, "o")
+        job = rig.db.create_job(path, "r1", 10 ** 9, "o")
         d = _stage(rig, job.id, "input.mov.partial")
         w = DownloadWorker(0, rig.cfg, rig.db, rig.dbx, MagicMock(), threading.Event(),
                            JobDispatcher(rig.cfg, rig.db, threading.Event()))

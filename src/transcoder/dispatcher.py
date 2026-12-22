@@ -219,6 +219,11 @@ class JobDispatcher(threading.Thread):
         self.download_paused_since: float | None = None
         self.download_paused_by: str = ""
 
+        # (job id, rev) of the videos already opened on Dropbox and found worth
+        # downloading, so a download that is paused and resumed ten times is
+        # not checked ten times.
+        self.checked_before_download: set[tuple[int, str]] = set()
+
         # Convoy mode: when transcode_q is empty AND ≥2 download workers are
         # actively pulling bytes, all 4 workers split the WAN four ways and
         # the transcoder waits ~45 min for any of them to finish. Convoy mode

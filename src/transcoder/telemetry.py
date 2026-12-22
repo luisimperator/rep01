@@ -200,6 +200,16 @@ class StatusPublisher(threading.Thread):
         except Exception:
             pass
         try:
+            spared = self.db.spared_downloads()
+            lines.append(
+                f"- nothing to convert, seen before downloading: "
+                f"`{sum(n for n, _ in spared.values())} videos, "
+                f"{_human_bytes(sum(b for _, b in spared.values()))}`"
+                + "".join(f", `{k}={n}`" for k, (n, _) in sorted(spared.items()))
+            )
+        except Exception:
+            pass
+        try:
             lines.append("- transparent and master .mov, past conversions: "
                          + ", ".join(f"`{k}={v}`" for k, v in self.db.alpha_history().items()))
         except Exception:
