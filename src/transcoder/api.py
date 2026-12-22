@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from .config import EncoderPreference
 from .database import Database, JobState
 from .progress import REGISTRY as ACTIVITY
+from .stall import Stall
 from .updater import read_status as read_update_status
 
 if TYPE_CHECKING:
@@ -513,31 +514,37 @@ def _pause_duration_sec(qs: dict[str, list[str]]) -> float | None:
 
 # ---------------------------------------------------------------- payload util
 
-# Job-count totals change slowly; recounting the whole jobs table on every
-# 3s poll took 3-10s on HEAVY7 (log of 2026-12-07). Serve a cached copy and
-# let ONE request at a time refresh it.
-_DB_STATS_TTL_SEC = 60.0
-_db_stats_lock = threading.Lock()
-_db_stats_cache: dict = {"at": 0.0, "value": None, "refreshing": False}
+# Totals over the jobs table change slowly, but recounting them on every 3s
+# poll took 3-10s on HEAVY7 (log of 2026-12-07). Serve a cached copy and let
+# ONE request at a time refresh it. v8.5.3 covered the status counts only;
+# v8.6.0 extends it to the savings, projection and lighthouse numbers.
+_TOTALS_TTL_SEC = 60.0
+_totals_lock = threading.Lock()
+
+
+def _cached_totals(api: "ApiServer", key: tuple, compute):
+    """`compute()` at most once per TTL per key; stale while one refreshes."""
+    with _totals_lock:
+        cache = api.__dict__.setdefault("_totals_cache", {})
+        slot = cache.setdefault(key, {"at": 0.0, "value": None, "refreshing": False})
+        value = slot["value"]
+        fresh = value is not None and time.time() - slot["at"] < _TOTALS_TTL_SEC
+        if fresh or (value is not None and slot["refreshing"]):
+            return value
+        slot["refreshing"] = True
+    try:
+        value = compute()
+        with _totals_lock:
+            slot["value"] = value
+            slot["at"] = time.time()
+        return value
+    finally:
+        with _totals_lock:
+            slot["refreshing"] = False
 
 
 def _cached_db_stats(api: "ApiServer") -> dict:
-    now = time.time()
-    with _db_stats_lock:
-        value = _db_stats_cache["value"]
-        fresh = value is not None and now - _db_stats_cache["at"] < _DB_STATS_TTL_SEC
-        if fresh or (value is not None and _db_stats_cache["refreshing"]):
-            return value
-        _db_stats_cache["refreshing"] = True
-    try:
-        value = api.db.get_stats()
-        with _db_stats_lock:
-            _db_stats_cache["value"] = value
-            _db_stats_cache["at"] = time.time()
-        return value
-    finally:
-        with _db_stats_lock:
-            _db_stats_cache["refreshing"] = False
+    return _cached_totals(api, ("db_stats",), api.db.get_stats)
 
 
 # A status answer slower than this gets its per-part timings logged, so the
@@ -828,6 +835,10 @@ def _tail_lines(path: Path, n: int) -> list[str]:
 
 def _stats_payload(api: ApiServer) -> dict:
     """Today vs. all-time conversion savings, used by the dashboard's stats card."""
+    return _cached_totals(api, ("savings",), lambda: _compute_stats(api))
+
+
+def _compute_stats(api: ApiServer) -> dict:
     from datetime import datetime, timezone, timedelta
     # "Today" starts at local midnight (daemon's timezone), not UTC midnight,
     # so the dashboard counter rolls over when the user's wall clock hits 00:00 —
@@ -1426,6 +1437,7 @@ def _reorganize_run(api: ApiServer, body: dict) -> dict:
         reorganize_pair,
         schedule_h264_delete,
     )
+    from .verify import make_successor_check
 
     with api._reorganize_lock:
         if api._reorganize_run is not None and not api._reorganize_run.finished:
@@ -1545,6 +1557,7 @@ def _reorganize_run(api: ApiServer, body: dict) -> dict:
                         schedule_h264_delete(
                             dropbox, h264_dir, delay,
                             successor_resolver=_video_successor_name,
+                            successor_check=make_successor_check(dropbox, cfg.ffprobe_path),
                         )
 
                 if a_pairs and audio_done_in_folder == len(a_pairs):
@@ -1558,6 +1571,7 @@ def _reorganize_run(api: ApiServer, body: dict) -> dict:
                         schedule_h264_delete(
                             dropbox, wav_dir, delay,
                             successor_resolver=_audio_successor_name,
+                            successor_check=make_successor_check(dropbox, cfg.ffprobe_path),
                         )
 
                 # Sweep ._ resource forks in this folder if cleanup is
@@ -1898,6 +1912,19 @@ def _new_tree_node(path: str) -> dict:
     }
 
 
+def _current_stall(api: ApiServer):
+    """What is keeping the pipeline from moving (stall.Stall), or None."""
+    monitor = getattr(getattr(api, "daemon", None), "stall_monitor", None)
+    if monitor is None:
+        return None
+    try:
+        found = monitor.check()
+    except Exception:
+        logger.debug("stall check failed", exc_info=True)
+        return None
+    return found if isinstance(found, Stall) else None
+
+
 def _lighthouse_payload(api: ApiServer) -> dict:
     """At-a-glance status: green / yellow / red.
 
@@ -1907,7 +1934,8 @@ def _lighthouse_payload(api: ApiServer) -> dict:
       🟢 green  — pipeline is doing its thing OR caught up on the watch folder.
       🟡 yellow — something off-nominal (warming up, slow, scanner error,
                   long transcode with no completions in 6h).
-      🔴 red    — pending > 0 AND zero jobs in last 6h AND zero active workers.
+      🔴 red    — nothing is moving and we know why (disk full, staging full),
+                  or pending > 0 AND zero jobs in last 6h AND zero active workers.
                   i.e. there's work to do and nobody's doing it.
 
     Recent activity window is 6 hours. Baseline rate uses the same span
@@ -1923,10 +1951,14 @@ def _lighthouse_payload(api: ApiServer) -> dict:
     six_hours_ago = now - timedelta(hours=6)
     seven_days_ago = now - timedelta(days=7)
 
-    s_6h = api.db.get_savings_stats(since=six_hours_ago, path_prefix=root)
-    s_7d = api.db.get_savings_stats(since=seven_days_ago, path_prefix=root)
-
-    cen_root = api.db.get_folder_census_totals(root)
+    s_6h, s_7d, cen_root, started_at = _cached_totals(
+        api, ("lighthouse", root), lambda: (
+            api.db.get_savings_stats(since=six_hours_ago, path_prefix=root),
+            api.db.get_savings_stats(since=seven_days_ago, path_prefix=root),
+            api.db.get_folder_census_totals(root),
+            api.db.get_earliest_done_at(path_prefix=root),
+        ),
+    )
     pending_bytes = int(cen_root["pending_bytes"])
 
     depths = api.dispatcher.queue_depths()
@@ -1941,7 +1973,6 @@ def _lighthouse_payload(api: ApiServer) -> dict:
 
     # Baseline rate: same span logic as the projection so a fresh daemon
     # that's only run for 24h doesn't have its baseline divided by 7.
-    started_at = api.db.get_earliest_done_at(path_prefix=root)
     if started_at and started_at > seven_days_ago:
         span_sec = (now - started_at).total_seconds()
     else:
@@ -1965,6 +1996,8 @@ def _lighthouse_payload(api: ApiServer) -> dict:
     except Exception:
         pause_left = None
 
+    stall = _current_stall(api)
+
     if paused:
         # Paused on purpose (editing, night mode): queued jobs sit "in
         # flight" and nothing finishes — that is not a stuck pipeline.
@@ -1974,6 +2007,12 @@ def _lighthouse_payload(api: ApiServer) -> dict:
             f"Resumes by itself in {_human_duration(pause_left)}."
             if pause_left else "Click Resume to continue processing."
         )
+    elif stall is not None:
+        # Before this the card read "Long transcode in progress" through days
+        # of refused downloads.
+        status = "red"
+        headline = stall.headline
+        detail = stall.detail
     elif uptime_sec < 600:
         status = "yellow"
         mins = int(uptime_sec / 60)
@@ -2069,6 +2108,11 @@ def _projection_payload(api: ApiServer) -> dict:
       - Reduction ratio + bucket breakdown (resolution proxy) so the
         operator can sanity-check the freed-bytes estimate.
     """
+    root = (api.config.dropbox_root or "").rstrip("/") or "/"
+    return _cached_totals(api, ("projection", root), lambda: _compute_projection(api))
+
+
+def _compute_projection(api: ApiServer) -> dict:
     from datetime import datetime, timedelta, timezone
 
     cfg = api.config

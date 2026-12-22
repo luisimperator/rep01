@@ -90,7 +90,7 @@ import threading
 GOVERNOR = BandwidthGovernor()
 
 
-@dataclass
+@dataclass(slots=True)  # up to ~1M of these are alive during a tree walk
 class DropboxFileInfo:
     """Information about a file in Dropbox."""
     path: str
@@ -1209,14 +1209,21 @@ class DropboxClient:
 
         return self._retry_operation(operation, f"claim_create({path})")
 
-    def compute_content_hash(self, local_path: Path) -> str:
+    def compute_content_hash(
+        self,
+        local_path: Path,
+        progress: Callable[[int], None] | None = None,
+    ) -> str:
         """
         Compute Dropbox content hash for local file.
 
-        This matches Dropbox's content_hash algorithm.
+        This matches Dropbox's content_hash algorithm. `progress`, when given,
+        is called with the bytes hashed so far after every 4 MB block; it may
+        raise to interrupt a long hash (pause, shutdown).
         """
         block_size = 4 * 1024 * 1024  # 4MB blocks
         block_hashes = []
+        hashed = 0
 
         with open(local_path, 'rb') as f:
             while True:
@@ -1224,5 +1231,8 @@ class DropboxClient:
                 if not block:
                     break
                 block_hashes.append(hashlib.sha256(block).digest())
+                hashed += len(block)
+                if progress is not None:
+                    progress(hashed)
 
         return hashlib.sha256(b''.join(block_hashes)).hexdigest()

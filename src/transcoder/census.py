@@ -254,10 +254,13 @@ def run_census(
         if isinstance(entry, str):
             # Page-boundary cursor; ignored — we don't checkpoint census.
             continue
-        # entry is a DropboxFileInfo
-        all_files.append((entry.path, int(entry.size)))
-        all_paths.add(entry.path)
+        # entry is a DropboxFileInfo. Only videos are ever classified, and only
+        # videos are looked up in all_paths (their h265/ sibling or mirror
+        # copy); keeping the other ~1M paths just cost memory.
         yielded += 1
+        if is_video_file(entry.path, config.video_extensions):
+            all_files.append((entry.path, int(entry.size)))
+            all_paths.add(entry.path)
         if progress_cb is not None and (yielded % 1000) == 0:
             progress_cb({"phase": "list", "files_seen": yielded})
 

@@ -3,11 +3,9 @@ Daemon-side self-health agent.
 
 Runs in a background thread every `interval_sec` (default 3h). Checks for
 known failure patterns and applies the corresponding auto-fix without
-operator intervention. Posts a recurring status report to a sticky
-GitHub Issue when the IncidentReporter is configured.
-
-The intent: replace "operator copy-pastes log into chat" with "daemon
-self-diagnoses, auto-fixes what it can, posts a single Issue summary."
+operator intervention. Between the full checks it asks once a minute whether
+anything is moving at all (see stall.py). Problems that need a person open (or
+comment on) a GitHub Issue when the IncidentReporter is configured.
 """
 
 from __future__ import annotations
@@ -30,6 +28,7 @@ if TYPE_CHECKING:
     from .dispatcher import JobDispatcher
     from .dropbox_client import DropboxClient
     from .incidents import IncidentReporter
+    from .stall import Stall, StallMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -41,14 +40,18 @@ class CheckResult:
     detail: str
     actions_taken: list[str] = field(default_factory=list)
     needs_human: bool = False
+    # Wording without numbers for the GitHub issue title. Incidents are grouped
+    # by title, so a count in it opens a new issue on every check.
+    title: str = ""
 
 
 class SelfHealthAgent(threading.Thread):
     """Periodic self-diagnosis + auto-fix + GitHub status reporting."""
 
-    HEALTH_FINGERPRINT = "fp:daemon-health"
     INITIAL_DELAY_SEC = 60         # let daemon settle before first check
     DEFAULT_INTERVAL_SEC = 3 * 3600
+    REPORT_AGAIN_SEC = 24 * 3600
+    STALL_TICK_SEC = 60            # how often to ask "is anything moving?"
 
     def __init__(
         self,
@@ -59,6 +62,7 @@ class SelfHealthAgent(threading.Thread):
         reporter: "IncidentReporter | None",
         stop_event: threading.Event,
         interval_sec: int = DEFAULT_INTERVAL_SEC,
+        stall_monitor: "StallMonitor | None" = None,
     ) -> None:
         super().__init__(name="self-health", daemon=True)
         self.config = config
@@ -68,6 +72,9 @@ class SelfHealthAgent(threading.Thread):
         self.reporter = reporter
         self.stop_event = stop_event
         self.interval_sec = interval_sec
+        self.stall_monitor = stall_monitor
+        self._stall: "Stall | None" = None
+        self._reported_at: dict[str, float] = {}
         self._last_summary: dict | None = None
         # Visibility surface for /api/health and the dashboard.
         self._wake = threading.Event()
@@ -134,9 +141,13 @@ class SelfHealthAgent(threading.Thread):
         """Wait up to `sec` seconds. Returns True if stop_event fired (caller
         should exit). Wakes early if trigger_now() was called."""
         deadline = time.monotonic() + sec
+        next_tick = time.monotonic() + self.STALL_TICK_SEC
         while True:
             if self.stop_event.is_set():
                 return True
+            if time.monotonic() >= next_tick:
+                self._stall_tick()
+                next_tick = time.monotonic() + self.STALL_TICK_SEC
             if self._wake.is_set():
                 self._wake.clear()
                 return False
@@ -145,6 +156,46 @@ class SelfHealthAgent(threading.Thread):
                 return False
             # Poll every 0.5s so trigger_now() and stop_event are responsive.
             self.stop_event.wait(min(0.5, remaining))
+
+    def _stall_tick(self) -> None:
+        """Notice a stop within minutes instead of at the next full check
+        (6 hours apart on HEAVY7)."""
+        if self.stall_monitor is None:
+            return
+        try:
+            stall = self.stall_monitor.check()
+        except Exception:
+            logger.exception("stall check crashed")
+            return
+        before, self._stall = self._stall, stall
+        if stall is not None and (before is None or before.kind != stall.kind):
+            logger.error(f"STALLED — {stall.headline}. {stall.detail}")
+            if self.reporter and self.reporter.enabled:
+                self._report_needs_human(self._stall_result(stall))
+        elif stall is None and before is not None:
+            logger.info(f"stall over — was: {before.headline}")
+
+    @staticmethod
+    def _stall_result(stall: "Stall") -> CheckResult:
+        return CheckResult(
+            "progress", False, f"{stall.headline}. {stall.detail}",
+            needs_human=True, title=stall.headline,
+        )
+
+    def _report_needs_human(self, r: CheckResult) -> None:
+        # One report a day per problem; a lasting one shouldn't add a comment
+        # at every check. The log and the dashboard always have it.
+        key = f"{r.name}: {r.title or r.detail}"
+        now = time.time()
+        if now - self._reported_at.get(key, 0.0) < self.REPORT_AGAIN_SEC:
+            return
+        self._reported_at[key] = now
+        self.reporter.report(
+            kind="needs-human",
+            summary=key,
+            log_tail="\n".join([r.detail, *r.actions_taken]),
+            context={"check": r.name},
+        )
 
     def run_once(self) -> dict:
         """Run one round of checks + fixes; return the summary dict."""
@@ -156,6 +207,8 @@ class SelfHealthAgent(threading.Thread):
             self._check_transcode_health(),
             self._check_disk_pressure(),
             self._check_dropbox_connectivity(),
+            self._check_progress(),
+            self._check_kept_originals(),
         ]
 
         summary = self._summarize(results, elapsed=time.time() - started)
@@ -170,19 +223,42 @@ class SelfHealthAgent(threading.Thread):
         )
 
         if self.reporter and self.reporter.enabled:
-            self._post_health_report(summary, results)
+            # Only problems go to GitHub. "OK" every few hours piled 850
+            # comments on one issue; the regular pulse is telemetry's job.
             for r in results:
                 if r.needs_human:
-                    self.reporter.report(
-                        kind="needs-human",
-                        summary=f"{r.name}: {r.detail}",
-                        log_tail="\n".join(r.actions_taken),
-                        context={"check": r.name},
-                    )
+                    self._report_needs_human(r)
 
         return summary
 
     # --------------------------------------------------------------- checks
+
+    def _check_progress(self) -> CheckResult:
+        """Work is waiting: is any of it moving?"""
+        if self.stall_monitor is None:
+            return CheckResult("progress", True, "not monitored")
+        try:
+            stall = self.stall_monitor.check()
+        except Exception as e:
+            return CheckResult("progress", False, f"check failed: {e}")
+        if stall is None:
+            return CheckResult("progress", True, "pipeline moving, paused or caught up")
+        self._stall = stall
+        return self._stall_result(stall)
+
+    def _check_kept_originals(self) -> CheckResult:
+        """Originals not deleted because their H.265 failed the last check."""
+        from .reorganize import KEPT_ORIGINALS
+        n = len(KEPT_ORIGINALS)
+        if not n:
+            return CheckResult("originals", True, "every replaced original checked out")
+        return CheckResult(
+            "originals", False,
+            f"{n} original(s) kept in h264/ or wav/ because the replacement "
+            f"failed the final check; the log lists them (search KEEPING)",
+            needs_human=True,
+            title="originals kept: replacement failed the final check",
+        )
 
     def _check_partials(self) -> CheckResult:
         """Stale .partial files older than 7 days are dead weight; remove them."""
@@ -324,6 +400,7 @@ class SelfHealthAgent(threading.Thread):
                 f"(success rate {success_rate*100:.0f}%). Dispatcher paused.",
                 actions_taken=actions,
                 needs_human=True,
+                title="almost every transcode is failing. Dispatcher paused.",
             )
 
         return CheckResult(
@@ -374,7 +451,7 @@ class SelfHealthAgent(threading.Thread):
         except Exception as e:
             return CheckResult(
                 "dropbox", False, f"connection check raised: {e}",
-                needs_human=True,
+                needs_human=True, title="connection check raised an error",
             )
         if not ok:
             return CheckResult(
@@ -420,44 +497,6 @@ class SelfHealthAgent(threading.Thread):
             "elapsed_sec": round(elapsed, 2),
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
-
-    def _post_health_report(self, summary: dict, results: list[CheckResult]) -> None:
-        from . import __version__
-        body_parts = [
-            f"**Headline:** {summary['headline']}",
-            f"**Checks:** {summary['ok_checks']}/{summary['total_checks']} ok, "
-            f"{summary['escalations']} escalation(s), "
-            f"{len(summary['actions'])} auto-fix(es) applied",
-            f"**Daemon:** v{__version__}",
-            "",
-            "| Check | Status | Detail |",
-            "|---|---|---|",
-        ]
-        for r in results:
-            status = "needs human" if r.needs_human else ("ok" if r.ok else "warn")
-            detail_safe = r.detail.replace("|", "\\|")
-            body_parts.append(f"| {r.name} | {status} | {detail_safe} |")
-        if summary["actions"]:
-            body_parts.append("")
-            body_parts.append("**Auto-fixes applied:**")
-            for a in summary["actions"]:
-                body_parts.append(f"- {a}")
-        body = "\n".join(body_parts)
-
-        # Use a stable fingerprint so every health check reuses the same issue.
-        try:
-            self.reporter.report(
-                kind="daemon-health",
-                summary=summary["headline"],
-                log_tail=body,
-                context={
-                    "interval_hours": round(self.interval_sec / 3600, 1),
-                    "actions_count": len(summary["actions"]),
-                    "escalations": summary["escalations"],
-                },
-            )
-        except Exception:
-            logger.exception("could not post health report")
 
 
 # ---------------------------------------------------------------- helpers

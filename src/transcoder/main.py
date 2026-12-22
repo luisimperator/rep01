@@ -192,6 +192,7 @@ class Daemon:
         self.census_worker: CensusWorker | None = None
         self.deep_scan: DeepScanWorker | None = None
         self.incident_reporter = None  # IncidentReporter | None, set in setup()
+        self.stall_monitor = None  # StallMonitor | None, set in start_workers()
         self.auto_updater = None  # AutoUpdater | None, set in setup()
         self.restart_requested = False
         self.stop_event = threading.Event()
@@ -253,6 +254,18 @@ class Daemon:
                 f"fast lane: requeued {revived} job(s) previously skipped "
                 f"as too small / low bitrate"
             )
+
+        # v8.6.0: short clips no longer fail over one missing frame.
+        short_clips = self.db.requeue_short_clip_skips()
+        if short_clips:
+            logger.info(
+                f"requeued {short_clips} short clip(s) wrongly marked corrupt "
+                f"(output one frame or so shorter than the source)"
+            )
+
+        audio = self.db.requeue_unretried_audio(self.config.watchdog.max_retries)
+        if audio:
+            logger.info(f"requeued {audio} audio job(s) that had failed without a retry")
 
         # Kill any orphan ffmpeg.exe left behind by a previous daemon instance
         # that was terminated abruptly (Task Scheduler restart, manual kill,
@@ -382,6 +395,7 @@ class Daemon:
                 auto_apply=upd.auto_apply,
                 install_dir=install_dir,
                 request_restart=self.request_restart,
+                token=self.config.github_token(),
             )
             self.auto_updater.start()
             self.workers.append(self.auto_updater)
@@ -476,6 +490,10 @@ class Daemon:
         # the operator (and any AI assistant subscribed to the repo) sees
         # what's happening without having to copy log files by hand.
         from .self_health import SelfHealthAgent
+        from .stall import StallMonitor
+        self.stall_monitor = StallMonitor(
+            self.config, self.db, self.dispatcher, self.disk_budget,
+        )
         interval_sec = max(60, int(self.config.incidents.health_check_interval_minutes) * 60)
         self.self_health = SelfHealthAgent(
             config=self.config,
@@ -485,6 +503,7 @@ class Daemon:
             reporter=self.incident_reporter,
             stop_event=self.stop_event,
             interval_sec=interval_sec,
+            stall_monitor=self.stall_monitor,
         )
         self.self_health.start()
         logger.info(
@@ -589,6 +608,7 @@ class Daemon:
                     self.db,
                     self.stop_event,
                     self.dispatcher,
+                    disk_budget=self.disk_budget,
                 )
                 worker.start()
                 self.workers.append(worker)
@@ -665,13 +685,11 @@ class Daemon:
         tele = self.config.telemetry
         if tele.enabled:
             from .telemetry import StatusPublisher
-            tele_token = (
-                (tele.github_token or "").strip()
-                or (self.config.incidents.github_token or "").strip()
-                or os.environ.get("GITHUB_TOKEN", "")
-            )
             publisher = StatusPublisher(
-                self.config, self.db, self.stop_event, self.config.log_dir, tele_token,
+                self.config, self.db, self.stop_event, self.config.log_dir,
+                self.config.github_token(),
+                stall_monitor=self.stall_monitor,
+                dispatcher=self.dispatcher,
             )
             publisher.start()
             self.workers.append(publisher)
@@ -733,6 +751,7 @@ class Daemon:
                 and self.dropbox is not None
                 and sweep_every > 0
                 and scans_since_dotu_sweep >= sweep_every
+                and self._dot_underscore_sweep_due()
             ):
                 if self._start_dot_underscore_sweep():
                     scans_since_dotu_sweep = 0
@@ -747,6 +766,28 @@ class Daemon:
                 if self.scan_trigger.wait(timeout=min(remaining, 1.0)):
                     logger.info("scan-now triggered via API")
                     break
+
+    _DOTU_LAST_SETTING = "dot_underscore_sweep.finished_at"
+
+    def _dot_underscore_sweep_due(self) -> bool:
+        """False while the last whole-tree ._ pass is recent enough.
+
+        The nightly cold sweep runs the same pass over the same listing, so a
+        completed one counts. Kept in the DB: a restart doesn't reset it.
+        """
+        gap = self.config.cleanup_dot_underscore_min_interval_hours * 3600
+        if gap <= 0:
+            return True
+        try:
+            last = float(self.db.get_setting(self._DOTU_LAST_SETTING) or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        cold = getattr(self, "cold_sweep", None)
+        if cold is not None:
+            done = cold.status().get("last") or {}
+            if done.get("status") == "done":
+                last = max(last, float(done.get("finished_at") or 0))
+        return time.time() - last >= gap
 
     def _start_dot_underscore_sweep(self) -> bool:
         """Launch the ._ sweep in the background. False if one is still running."""
@@ -771,6 +812,7 @@ class Daemon:
                 self.config.dot_underscore_target_folder_names,
                 max_size_bytes=self.config.dot_underscore_max_size_bytes,
             )
+            self.db.set_setting(self._DOTU_LAST_SETTING, str(time.time()))
             if results:
                 total = sum(results.values())
                 logger.info(
@@ -1783,7 +1825,8 @@ def show_encoders() -> None:
     default=None,
     help='Path to the git checkout (default: the package source tree).',
 )
-def update(install_dir: str | None) -> None:
+@click.pass_context
+def update(ctx: click.Context, install_dir: str | None) -> None:
     """
     Apply an available update: git pull + pip install if pyproject changed.
 
@@ -1797,7 +1840,11 @@ def update(install_dir: str | None) -> None:
     console.print(f"[blue]Updating HeavyDrops Transcoder at {install_dir}[/blue]")
     console.print(f"[blue]Installed version: {installed_version()}[/blue]\n")
 
-    rc = apply_update(Path(install_dir), log_fn=console.print)
+    try:
+        token = load_config(ctx.obj.get('config_path')).github_token() or None
+    except Exception:
+        token = None  # a broken config must not block the update that may fix it
+    rc = apply_update(Path(install_dir), log_fn=console.print, token=token)
 
     if rc == 0:
         console.print("\n[green]Update applied.[/green] Restart the daemon to load the new code.")
@@ -1822,6 +1869,7 @@ def check_update(ctx: click.Context) -> None:
             db,
             config.updater.github_repo,
             timeout_sec=config.updater.check_timeout_sec,
+            token=config.github_token() or None,
         )
     finally:
         db.close()

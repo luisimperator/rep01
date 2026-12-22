@@ -29,9 +29,10 @@ from .dropbox_client import (
 )
 from .encoder_detect import EncoderType, select_best_encoder
 from .ffmpeg_builder import FFmpegCommand, FFmpegCommandBuilder
-from .prober import ProbeError, ProbeResult, probe_video, validate_output
+from .prober import ProbeError, ProbeResult, frame_count, probe_video, validate_output
 from .scanner import Scanner
 from .progress import REGISTRY
+from .verify import make_successor_check
 from .utils import (
     SUBPROCESS_FLAGS,
     format_bytes,
@@ -82,6 +83,21 @@ class DownloadYielded(DownloadPaused):
     file. Same handling as a pause — partial kept, job requeued — so it
     resumes from where it stopped once a slot frees up."""
     pass
+
+
+class FFmpegNeverStarted(Exception):
+    """The ffmpeg process died before opening the input. An environment
+    problem, not a problem with the file: retry later."""
+    pass
+
+
+def _ffmpeg_wrote_anything(log_file: Path) -> bool:
+    """False when the per-job log holds nothing but our own command header."""
+    try:
+        with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+            return any(ln.strip() and not ln.startswith("# command:") for ln in f)
+    except OSError:
+        return True  # can't tell: keep the normal failure path
 
 
 class BaseWorker(threading.Thread):
@@ -326,14 +342,24 @@ class DownloadWorker(BaseWorker):
                 have = partial_path.stat().st_size if partial_path.exists() else 0
             except OSError:
                 have = 0
-            granted = self.disk_budget.wait_for_slot(
-                job.id, max(0, int(job.dropbox_size or 0) - have), self.stop_event
-            )
-            if not granted:
-                logger.info(f"[{self.name}] Aborting job {job.id}: shutting down")
-                return
+            need = max(0, int(job.dropbox_size or 0) - have)
+        else:
+            need = None
 
         try:
+            if need is not None:
+                priority = self.dispatcher.job_is_priority(job)
+                granted = self.disk_budget.wait_for_slot(
+                    job.id, need, self.stop_event,
+                    interrupt=self._make_slot_interrupt(priority),
+                    min_free_scale=(
+                        self.config.disk_budget.priority_min_free_fraction
+                        if priority else 1.0
+                    ),
+                )
+                if not granted:
+                    logger.info(f"[{self.name}] Aborting job {job.id}: shutting down")
+                    return
             self._download_job(job)
         except DropboxRevChangedError as e:
             logger.warning(f"[{self.name}] Rev changed during download: {e}")
@@ -369,6 +395,55 @@ class DownloadWorker(BaseWorker):
             self._handle_failure(job, str(e))
             if self.disk_budget is not None:
                 self.disk_budget.release(job.id)
+
+    def _make_slot_interrupt(self, priority: bool) -> Callable[[], None]:
+        """Check run every second while a job waits for disk space.
+
+        A barred worker used to be deaf: it ignored the pause button, and four
+        barred backlog jobs held all four slots while a fast-lane file sat in
+        the queue for hours (HEAVY7, 2026-12-07).
+        """
+        def interrupt() -> None:
+            if self.dispatcher.is_paused():
+                raise DownloadPaused()
+            if not priority and self.dispatcher.priority_download_waiting():
+                raise DownloadYielded()
+        return interrupt
+
+    def _verify_download(self, job: Job, partial_path: Path) -> None:
+        """Compare the downloaded bytes with Dropbox's own content hash.
+
+        Size alone was the only check: a segment damaged on the way (or a
+        partial resumed over bad bytes) would be encoded as it was, and the
+        good original deleted. Raises on a mismatch, after discarding the file
+        so the retry starts clean.
+        """
+        info = self.dropbox.get_metadata(job.dropbox_path)
+        expected = getattr(info, "content_hash", None)
+        if not isinstance(expected, str) or not expected:
+            return
+        if getattr(info, "rev", None) != job.dropbox_rev:
+            return  # changed meanwhile: verify_job_rev deals with it
+
+        def progress(_hashed: int) -> None:
+            if self.should_stop():
+                raise WorkerStop("Worker stopping")
+            if self.dispatcher.is_paused():
+                raise DownloadPaused()
+            # Hashing 100 GB takes minutes: keep the watchdog's stall clock and
+            # the activity panel alive.
+            marker = self._progress_marker
+            if marker is not None and marker[0] == job.id:
+                self._progress_marker = (job.id, marker[1], time.monotonic())
+            REGISTRY.touch(self.name)
+
+        actual = self.dropbox.compute_content_hash(partial_path, progress=progress)
+        if actual != expected:
+            partial_path.unlink(missing_ok=True)
+            raise ValueError(
+                "Downloaded file does not match Dropbox (content hash differs); "
+                "discarded, downloading again"
+            )
 
     def _download_job(self, job: Job) -> None:
         """Download file for job."""
@@ -443,7 +518,9 @@ class DownloadWorker(BaseWorker):
         if partial_path.exists():
             partial_size = partial_path.stat().st_size
             expected = int(job.dropbox_size or 0)
-            if partial_size > 0 and (not expected or partial_size < expected):
+            # A complete partial (interrupted while being checked) is kept too:
+            # the client returns at once and only the hash check is repeated.
+            if partial_size > 0 and (not expected or partial_size <= expected):
                 logger.info(
                     f"[{self.name}] Resumable partial found: "
                     f"{format_bytes(partial_size)} of {format_bytes(expected)}"
@@ -482,6 +559,8 @@ class DownloadWorker(BaseWorker):
                 if partial_path.exists():
                     partial_path.unlink()
                 return
+
+            self._verify_download(job, partial_path)
 
             # Rename to final path. If something raced and re-created
             # input_path between our existence check above and now, fall
@@ -829,6 +908,8 @@ class TranscodeWorker(BaseWorker):
         self.disk_budget = disk_budget
         self.incident_reporter = incident_reporter
         self._last_ffmpeg_log: Path | None = None
+        # The last ffmpeg run failed without printing anything at all.
+        self._last_run_silent = False
 
     def process_job(self, job: Job) -> None:
         """Transcode the file for the given job."""
@@ -1031,6 +1112,15 @@ class TranscodeWorker(BaseWorker):
         audio_fallback_used = False
         success = self._run_ffmpeg(cmd, job)
 
+        if not success and self._last_run_silent:
+            # ffmpeg died before printing a single line: it never got as far as
+            # opening the file (Windows shutting down, driver being replaced).
+            # Says nothing about this file, so don't burn hours on the CPU
+            # encoder or report the video as broken; try again later.
+            raise FFmpegNeverStarted(
+                "ffmpeg could not start (exited without any output)"
+            )
+
         if not success and probe_result.video_info.has_audio:
             # Try with audio re-encode fallback (only meaningful when the
             # source actually has an audio stream — otherwise the cmd has
@@ -1077,6 +1167,11 @@ class TranscodeWorker(BaseWorker):
                 )
                 success = self._run_ffmpeg(cmd, job)
 
+        if not success and self._last_run_silent:
+            raise FFmpegNeverStarted(
+                "ffmpeg could not start (exited without any output)"
+            )
+
         if not success:
             # File an auto-incident before raising so the operator (and any AI
             # tailing the repo) sees the actual ffmpeg stderr without having
@@ -1114,10 +1209,12 @@ class TranscodeWorker(BaseWorker):
             cmd.temp_output_path.replace(output_path)
 
         # Validate output
+        source_frames = frame_count(probe_result)
         is_valid, error = validate_output(
             output_path,
             probe_result.video_info.duration_sec,
             self.config.ffprobe_path,
+            expected_frames=source_frames,
         )
 
         duration_truncated = bool(error) and error.startswith("Duration mismatch")
@@ -1160,6 +1257,7 @@ class TranscodeWorker(BaseWorker):
                 output_path,
                 probe_result.video_info.duration_sec,
                 self.config.ffprobe_path,
+                expected_frames=source_frames,
             )
             duration_truncated = bool(error) and error.startswith("Duration mismatch")
 
@@ -1266,6 +1364,9 @@ class TranscodeWorker(BaseWorker):
                 tail_stop.set()
                 tail_thread.join(timeout=3)
 
+            self._last_run_silent = (
+                return_code != 0 and not _ffmpeg_wrote_anything(log_file)
+            )
             if return_code != 0:
                 # If we're paused, the non-zero code is because the availability
                 # gate killed ffmpeg — treat it as a pause, not a real failure.
@@ -1289,6 +1390,7 @@ class TranscodeWorker(BaseWorker):
             raise
         except Exception as e:
             logger.error(f"[{self.name}] FFmpeg error: {e}")
+            self._last_run_silent = not _ffmpeg_wrote_anything(log_file)
             self._kill_ffmpeg()
             return False
 
@@ -1484,9 +1586,11 @@ class AudioTranscoder(BaseWorker):
         db: Database,
         stop_event: threading.Event,
         dispatcher: JobDispatcher,
+        disk_budget: DiskBudget | None = None,
     ):
         super().__init__(f"audio-{worker_id}", config, db, stop_event, dispatcher)
         self._ffmpeg_process: subprocess.Popen | None = None
+        self.disk_budget = disk_budget
 
     def _abort_current(self) -> bool:
         """Watchdog kill hook — same semantics as TranscodeWorker's."""
@@ -1601,19 +1705,31 @@ class AudioTranscoder(BaseWorker):
         )
 
     def _handle_failure(self, job: Job, error: str) -> None:
-        new_count, will_retry = self.db.increment_retry(
+        # increment_retry returns (count, should_fail). It was read here as
+        # (count, will_retry), so one hiccup failed the job for good and a job
+        # that had used up its retries was retried again.
+        retry_count, should_fail = self.db.increment_retry(
             job.id, self.config.watchdog.max_retries,
         )
-        if will_retry:
+        if not should_fail:
             self.db.update_job_state(
-                job.id, JobState.RETRY_WAIT, error_message=error[:500],
+                job.id, JobState.RETRY_WAIT,
+                error_message=f"Retry {retry_count}: {error}"[:500],
             )
-            logger.info(f"[{self.name}] Will retry job {job.id} ({new_count}/{self.config.watchdog.max_retries})")
-        else:
-            self.db.update_job_state(
-                job.id, JobState.FAILED, error_message=error[:500],
+            logger.info(
+                f"[{self.name}] Will retry job {job.id} "
+                f"({retry_count}/{self.config.watchdog.max_retries})"
             )
-            logger.error(f"[{self.name}] Job {job.id} permanently failed after {new_count} retries")
+            return
+        self.db.update_job_state(
+            job.id, JobState.FAILED,
+            error_message=f"Max retries exceeded: {error}"[:500],
+        )
+        logger.error(
+            f"[{self.name}] Job {job.id} permanently failed after {retry_count} retries"
+        )
+        if self.disk_budget is not None:
+            self.disk_budget.release(job.id)
 
 
 class UploadWorker(BaseWorker):
@@ -1679,12 +1795,14 @@ class UploadWorker(BaseWorker):
         # Upload to /<parent>/h265/<name>.MP4 — the temporary location
         # before the optional reorganization swap.
         local_size = output_path.stat().st_size
-        self.dropbox.upload_file(
+        uploaded = self.dropbox.upload_file(
             output_path,
             job.output_path,
             overwrite=True,
             progress_callback=self._make_progress_callback(job, local_size),
         )
+
+        self._verify_upload(output_path, job.output_path, uploaded)
 
         logger.info(f"[{self.name}] Upload complete: {job.output_path}")
 
@@ -1726,6 +1844,29 @@ class UploadWorker(BaseWorker):
         # Clean up staging if configured
         if self.config.delete_staging_after_upload:
             self._cleanup_staging(job)
+
+    def _verify_upload(self, output_path: Path, remote_path: str, uploaded) -> None:
+        """Make sure Dropbox holds exactly the bytes we encoded.
+
+        This file is what replaces the original, so a mismatch removes the bad
+        copy (the reorganize pass pairs files by name) and fails the upload.
+        """
+        remote_hash = getattr(uploaded, "content_hash", None)
+        if not isinstance(remote_hash, str) or not remote_hash:
+            return
+
+        def progress(_hashed: int) -> None:
+            if self.should_stop():
+                raise WorkerStop("Worker stopping")
+            REGISTRY.touch(self.name)
+
+        if self.dropbox.compute_content_hash(output_path, progress=progress) == remote_hash:
+            return
+        try:
+            self.dropbox.delete_file(remote_path)
+        except Exception as e:
+            logger.warning(f"[{self.name}] Could not remove bad upload: {e}")
+        raise ValueError("Uploaded file does not match the local one (content hash differs)")
 
     def _try_reorganize_folder(self, just_finished_job: Job) -> None:
         """
@@ -1863,11 +2004,14 @@ class UploadWorker(BaseWorker):
             logger.info(
                 f"[{self.name}] Scheduling deletion of {backup_dir} in {delete_delay}s "
                 f"(Dropbox version history preserves the backups; "
-                f"successor-existence check active)"
+                f"each replacement is opened and checked first)"
             )
             schedule_h264_delete(
                 self.dropbox, backup_dir, delete_delay,
                 successor_resolver=resolver,
+                successor_check=make_successor_check(
+                    self.dropbox, self.config.ffprobe_path,
+                ),
             )
 
         # Sweep `._*` resource forks out of the same parent. Best-effort

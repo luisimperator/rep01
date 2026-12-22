@@ -9,7 +9,8 @@ version, OS, and the daemon version.
 
 Throttling: identical errors within `throttle_sec` are coalesced into
 comments on the same open issue, keyed by a short fingerprint computed
-from kind + summary. Beyond `throttle_sec`, a new comment is posted.
+from kind + summary. An open issue gets at most one new comment a day: a file
+that fails on every retry once collected 460 of them.
 After the issue is closed, the next occurrence opens a fresh one.
 """
 
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
 INCIDENT_LABEL = "auto-incident"
+COMMENT_AGAIN_SEC = 24 * 3600
 
 
 @dataclass
@@ -80,7 +82,9 @@ class IncidentReporter:
                 entry = self._throttle.get(fingerprint)
                 now = time.time()
 
-                if entry and (now - entry.last_reported_at) < self.throttle_sec:
+                if entry and (now - entry.last_reported_at) < max(
+                    self.throttle_sec, COMMENT_AGAIN_SEC
+                ):
                     entry.occurrences += 1
                     return self._issue_url(entry.issue_number)
 

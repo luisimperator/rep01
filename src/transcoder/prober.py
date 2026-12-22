@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -252,12 +253,62 @@ def _detect_bit_depth(video_stream: dict[str, Any], pix_fmt: str) -> int:
     return 8
 
 
+# How far the output's duration may drift from the source's. A plain 1% was
+# wrong at both ends: a 1.5s clip failed for being ONE frame short (31 healthy
+# clips marked corrupt on HEAVY7), while a 2h recording passed with 72s missing.
+DURATION_TOLERANCE = 0.01
+DURATION_DRIFT_FLOOR_SEC = 0.25
+DURATION_DRIFT_CEILING_SEC = 2.0
+
+
+def max_duration_drift(
+    expected_sec: float, tolerance: float = DURATION_TOLERANCE,
+) -> float:
+    """Largest acceptable |output - source| duration difference, in seconds.
+
+    1% of the duration, but at least 0.25s (never more than half of a tiny
+    clip) and at most 2s however long the recording is.
+    """
+    floor = min(DURATION_DRIFT_FLOOR_SEC, expected_sec / 2)
+    return min(max(expected_sec * tolerance, floor), DURATION_DRIFT_CEILING_SEC)
+
+
+_MISMATCH_RE = re.compile(r"Duration mismatch: expected ([\d.]+)s, got [\d.]+s \(diff ([\d.]+)s")
+
+
+def was_short_clip_false_positive(error_message: str | None) -> bool:
+    """True when an old "Duration mismatch" verdict would pass today.
+
+    The message holds values rounded to 0.1s, so the rounding error is counted
+    against the clip: whatever is accepted here really is within tolerance and
+    can't be marked corrupt again for the same reason.
+    """
+    m = _MISMATCH_RE.search(error_message or "")
+    if not m:
+        return False
+    expected, diff = float(m.group(1)), float(m.group(2))
+    return diff + 0.05 <= max_duration_drift(max(0.0, expected - 0.05))
+
+
+def frame_count(probe: ProbeResult) -> int | None:
+    """Frames in the first video stream, when the container records it."""
+    for stream in probe.raw_data.get("streams", []):
+        if stream.get("codec_type") == "video":
+            try:
+                n = int(stream.get("nb_frames") or 0)
+            except (ValueError, TypeError):
+                n = 0
+            return n or None
+    return None
+
+
 def validate_output(
     output_path: Path,
     expected_duration_sec: float,
     ffprobe_path: str = "ffprobe",
-    duration_tolerance: float = 0.01,  # 1% tolerance
+    duration_tolerance: float = DURATION_TOLERANCE,
     timeout: int = 60,
+    expected_frames: int | None = None,
 ) -> tuple[bool, str | None]:
     """
     Validate transcoded output file.
@@ -272,8 +323,13 @@ def validate_output(
         output_path: Path to output file.
         expected_duration_sec: Expected duration from input.
         ffprobe_path: Path to ffprobe binary.
-        duration_tolerance: Allowed duration difference ratio.
+        duration_tolerance: Allowed duration difference ratio (clamped, see
+            max_duration_drift).
         timeout: Probe timeout.
+        expected_frames: Source frame count, when known. An output holding
+            every source frame is complete whatever the two containers say
+            about duration (sources whose header duration covers a longer
+            audio track, for instance).
 
     Returns:
         Tuple of (is_valid, error_message).
@@ -292,9 +348,11 @@ def validate_output(
     # Check duration
     if expected_duration_sec > 0:
         duration_diff = abs(result.video_info.duration_sec - expected_duration_sec)
-        max_diff = expected_duration_sec * duration_tolerance
+        max_diff = max_duration_drift(expected_duration_sec, duration_tolerance)
+        out_frames = frame_count(result) if expected_frames else None
+        all_frames_there = bool(out_frames and out_frames >= expected_frames)
 
-        if duration_diff > max_diff:
+        if duration_diff > max_diff and not all_frames_there:
             return (
                 False,
                 f"Duration mismatch: expected {expected_duration_sec:.1f}s, "

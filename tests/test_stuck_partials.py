@@ -19,7 +19,9 @@ from transcoder.database import Database, JobState  # noqa: E402
 from transcoder.dispatcher import DOWNLOAD_STATES, JobDispatcher  # noqa: E402
 
 ROOT = "/HeavyDrops"
-GB = 1024 ** 3
+# Partials are created with truncate(): sparse on Linux, but Windows really
+# allocates the bytes, and 100+ "GB" of them filled the CI machine's disk.
+GB = 1024 ** 2 if sys.platform == "win32" else 1024 ** 3
 
 
 def _cfg(tmp_path, **kw):
@@ -50,6 +52,7 @@ class TestReserveOnlyWhatIsMissing:
         threading.Thread.__init__(w, name="downloader-0", daemon=True)
         w.config, w.db, w.claims = cfg, MagicMock(), None
         w.stop_event = threading.Event()
+        w.dispatcher = MagicMock()
         w._abort_download = threading.Event()
         w._progress_marker = None
         w.disk_budget = MagicMock(enabled=True)
@@ -68,6 +71,7 @@ class TestReserveOnlyWhatIsMissing:
         threading.Thread.__init__(w, name="downloader-0", daemon=True)
         w.config, w.db, w.claims = cfg, MagicMock(), None
         w.stop_event = threading.Event()
+        w.dispatcher = MagicMock()
         w._abort_download = threading.Event()
         w._progress_marker = None
         w.disk_budget = MagicMock(enabled=True)
@@ -109,18 +113,17 @@ class TestResumeFirst:
 
 
 class TestStatsCache:
-    def test_counted_once_per_ttl(self, monkeypatch):
-        monkeypatch.setattr(api_mod, "_db_stats_cache",
-                            {"at": 0.0, "value": None, "refreshing": False})
+    def test_counted_once_per_ttl(self):
         a = MagicMock()
         a.db.get_stats.return_value = {"state_counts": {}}
         for _ in range(20):
             api_mod._cached_db_stats(a)
         assert a.db.get_stats.call_count == 1
 
-    def test_stale_value_served_while_refreshing(self, monkeypatch):
-        monkeypatch.setattr(api_mod, "_db_stats_cache",
-                            {"at": 0.0, "value": {"old": 1}, "refreshing": True})
+    def test_stale_value_served_while_refreshing(self):
         a = MagicMock()
+        a._totals_cache = {
+            ("db_stats",): {"at": 0.0, "value": {"old": 1}, "refreshing": True},
+        }
         assert api_mod._cached_db_stats(a) == {"old": 1}
         a.db.get_stats.assert_not_called()
