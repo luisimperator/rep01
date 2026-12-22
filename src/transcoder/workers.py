@@ -75,8 +75,9 @@ class TranscodePaused(Exception):
 
 
 class DownloadPaused(Exception):
-    """The download was interrupted because the pipeline paused (night mode).
-    The partial is kept and the job requeued, so it resumes next window."""
+    """The download was interrupted because the pipeline paused (night mode)
+    or because downloads alone were paused. The partial is kept and the job
+    requeued, so it resumes from there."""
     pass
 
 
@@ -267,6 +268,10 @@ class DownloadWorker(BaseWorker):
             return None
         return time.monotonic() - marker[2]
 
+    def _on_hold(self) -> bool:
+        """True while no download may run: full pause or downloads-only pause."""
+        return self.dispatcher.is_paused() or self.dispatcher.is_download_paused()
+
     def process_job(self, job: Job) -> None:
         """Download the file for the given job."""
         self._abort_download.clear()
@@ -305,6 +310,13 @@ class DownloadWorker(BaseWorker):
                 job.id, JobState.SKIPPED_EXCLUDED,
                 error_message="camera/NLE proxy (proxy folder or _Proxy filename) — never transcoded",
             )
+            return
+
+        if self.dispatcher.is_download_paused():
+            # It was already in the queue when downloads were paused. The job
+            # is still NEW in the database, so leaving it there is enough: the
+            # dispatcher picks it again after the pause.
+            logger.debug(f"[{self.name}] Downloads paused; job {job.id} stays in line")
             return
 
         # Keyed cameras and graphics with a transparent background. The folder
@@ -417,10 +429,16 @@ class DownloadWorker(BaseWorker):
             if self.disk_budget is not None:
                 self.disk_budget.release(job.id)
         except DownloadPaused:
-            logger.info(
-                f"[{self.name}] Download paused (night mode) — requeuing job "
-                f"{job.id}; resumes from the partial next window"
-            )
+            if self.dispatcher.is_download_paused():
+                logger.info(
+                    f"[{self.name}] Downloads paused — job {job.id} back in "
+                    f"line; resumes from the partial"
+                )
+            else:
+                logger.info(
+                    f"[{self.name}] Download paused (night mode) — requeuing job "
+                    f"{job.id}; resumes from the partial next window"
+                )
             self.db.update_job_state(job.id, JobState.NEW)
             if self.disk_budget is not None:
                 self.disk_budget.release(job.id)
@@ -444,7 +462,7 @@ class DownloadWorker(BaseWorker):
         the queue for hours (HEAVY7, 2026-12-07).
         """
         def interrupt() -> None:
-            if self.dispatcher.is_paused():
+            if self._on_hold():
                 raise DownloadPaused()
             if not priority and self.dispatcher.priority_download_waiting():
                 raise DownloadYielded()
@@ -468,7 +486,7 @@ class DownloadWorker(BaseWorker):
         def progress(_hashed: int) -> None:
             if self.should_stop():
                 raise WorkerStop("Worker stopping")
-            if self.dispatcher.is_paused():
+            if self._on_hold():
                 raise DownloadPaused()
             # Hashing 100 GB takes minutes: keep the watchdog's stall clock and
             # the activity panel alive.
@@ -769,9 +787,9 @@ class DownloadWorker(BaseWorker):
             marker = self._progress_marker
             if marker is None or marker[0] != job.id or downloaded > marker[1]:
                 self._progress_marker = (job.id, downloaded, time.monotonic())
-            # Night mode (or a manual pause) — stop downloading too, not just
-            # transcoding. The partial is kept, so it resumes next window.
-            if self.dispatcher.is_paused():
+            # Night mode, a manual pause or a downloads-only pause. The partial
+            # is kept, so it resumes from here.
+            if self._on_hold():
                 raise DownloadPaused()
             # Fast lane: a priority file is waiting and every slot is busy —
             # this backlog download steps aside (partial kept on disk).
@@ -796,7 +814,7 @@ class DownloadWorker(BaseWorker):
                 ):
                     if self.should_stop():
                         raise WorkerStop("Worker stopping")
-                    if self.dispatcher.is_paused():
+                    if self._on_hold():
                         raise DownloadPaused()
                     if self.dispatcher.should_yield_download(self.name):
                         raise DownloadYielded()
@@ -838,6 +856,10 @@ class DownloadWorker(BaseWorker):
                 ):
                     if self.should_stop():
                         raise WorkerStop("Worker stopping")
+                    # Only the downloads-only pause: a full pause is still
+                    # noticed at the next chunk, as it always was here.
+                    if self.dispatcher.is_download_paused():
+                        raise DownloadPaused()
                     time.sleep(0.5)
                     waited += 0.5
 

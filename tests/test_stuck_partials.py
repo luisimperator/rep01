@@ -53,6 +53,7 @@ class TestReserveOnlyWhatIsMissing:
         w.config, w.db, w.claims = cfg, MagicMock(), None
         w.stop_event = threading.Event()
         w.dispatcher = MagicMock()
+        w.dispatcher.is_download_paused.return_value = False
         w._abort_download = threading.Event()
         w._progress_marker = None
         w.disk_budget = MagicMock(enabled=True)
@@ -72,6 +73,7 @@ class TestReserveOnlyWhatIsMissing:
         w.config, w.db, w.claims = cfg, MagicMock(), None
         w.stop_event = threading.Event()
         w.dispatcher = MagicMock()
+        w.dispatcher.is_download_paused.return_value = False
         w._abort_download = threading.Event()
         w._progress_marker = None
         w.disk_budget = MagicMock(enabled=True)

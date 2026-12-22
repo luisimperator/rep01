@@ -146,6 +146,7 @@ def _worker(cls, name):
     w.stop_event = threading.Event()
     w.dispatcher = MagicMock()
     w.dispatcher.is_paused.return_value = False
+    w.dispatcher.is_download_paused.return_value = False
     w.db, w.config = MagicMock(), MagicMock()
     w._progress_marker = None
     w.dropbox = MagicMock()

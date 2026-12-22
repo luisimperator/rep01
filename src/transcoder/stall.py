@@ -33,6 +33,8 @@ BARRED_ANYWAY_SEC = 6 * 3600
 IDLE_SEC = 2 * 3600
 
 _WORK_STATES = {JobState.NEW, JobState.DOWNLOADED, JobState.UPLOADING}
+# What can still move while only downloads are paused.
+_STAGED_STATES = {JobState.DOWNLOADED, JobState.UPLOADING}
 
 
 @dataclass(frozen=True)
@@ -80,11 +82,23 @@ class StallMonitor:
             with self._lock:
                 self._not_before = now
             return None
+        # Downloads paused: files waiting to be downloaded are not a stall. With
+        # nothing left to encode or upload the idle clock starts over, so it
+        # doesn't go off the moment downloads resume. An encode or upload that
+        # stopped moving still counts.
+        no_downloads = self.dispatcher.is_download_paused()
+        if no_downloads and not self._work_waiting(_STAGED_STATES):
+            with self._lock:
+                self._not_before = now
+            return None
         with self._lock:
             moved_at = max(self.registry.last_progress_at, self._not_before)
         idle = now - moved_at
 
-        barred = self.disk_budget.barred() if self.disk_budget is not None else None
+        barred = (
+            self.disk_budget.barred()
+            if self.disk_budget is not None and not no_downloads else None
+        )
         if barred is not None:
             waited = now - barred["since"]
             if waited >= BARRED_ANYWAY_SEC or (
@@ -92,7 +106,7 @@ class StallMonitor:
             ):
                 return self._barred_stall(barred, waited)
 
-        if idle >= IDLE_SEC and self._work_waiting():
+        if idle >= IDLE_SEC and self._work_waiting(_WORK_STATES):
             return Stall(
                 "idle", moved_at,
                 "Stopped: nothing is moving",
@@ -120,11 +134,11 @@ class StallMonitor:
             f"in Settings.",
         )
 
-    def _work_waiting(self) -> bool:
+    def _work_waiting(self, states: set[JobState]) -> bool:
         root = getattr(self.config, "dropbox_root", None) or None
         try:
             return bool(self.db.get_dispatchable_jobs(
-                _WORK_STATES, limit=1, path_prefix=root,
+                states, limit=1, path_prefix=root,
             ))
         except Exception:
             return False

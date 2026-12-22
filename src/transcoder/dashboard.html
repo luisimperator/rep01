@@ -261,6 +261,9 @@
   <button onclick="post('/api/scan-now')">Scan now</button>
   <button id="pause-btn" onclick="togglePause()">Pause</button>
   <button id="pause3h-btn" onclick="post('/api/pause?hours=3')">Pause 3h</button>
+  <button id="pause-dl-btn" onclick="post('/api/pause-downloads?hours=3')"
+          title="Stops Dropbox downloads only. Encoding and uploads continue. Clicking again sets it back to 3 hours.">Pause downloads for 3 hours</button>
+  <button id="resume-dl-btn" onclick="post('/api/resume-downloads')" disabled>Resume downloads</button>
   <button onclick="post('/api/retry-failed')">Retry FAILED</button>
   <button onclick="sweepDotUnderscoreNow()">Sweep ._ now</button>
   <button class="danger" onclick="killFfmpeg()">Kill all ffmpeg</button>
@@ -445,11 +448,20 @@ function renderNow(s, a) {
   } else if (s.dispatcher && s.dispatcher.paused) {
     what = `Paused`;
     why = `Click <b>Resume</b> to continue processing.`;
+  } else if (s.dispatcher && s.dispatcher.downloads_paused) {
+    what = `Downloads paused`;
+    why = `Encoding and uploads continue with what is already on disk. ` + downloadsResumeText(s.dispatcher);
   } else {
     what = `Idle — waiting for next scan`;
     why = `${s.dispatcher.download + s.dispatcher.transcode + s.dispatcher.upload} jobs in queue · ${s.dispatcher.active} active`;
   }
   el.innerHTML = `<div class="what">${what}</div><div class="why">${why}</div>`;
+}
+
+function downloadsResumeText(d) {
+  return d.download_pause_remaining_sec != null
+    ? `Downloads resume in ${fmtDuration(d.download_pause_remaining_sec)}.`
+    : `Click <b>Resume downloads</b> to start them again.`;
 }
 
 function renderStats(stats) {
@@ -484,7 +496,9 @@ function renderStatus(s) {
     card('Scan mode', s.scan.mode || 'idle', s.scan.mode === 'bulk' ? 'warn' : 'ok',
          s.scan.bulk_pass_complete ? 'bulk done' : (s.scan.mode === 'bulk' ? 'first pass' : '')),
     card('Entries seen', (s.scan.entries_seen || 0).toLocaleString()),
-    card('Dispatcher', s.dispatcher.paused ? 'PAUSED' : 'running', s.dispatcher.paused ? 'warn' : 'ok',
+    card('Dispatcher',
+         s.dispatcher.paused ? 'PAUSED' : (s.dispatcher.downloads_paused ? 'downloads paused' : 'running'),
+         s.dispatcher.paused || s.dispatcher.downloads_paused ? 'warn' : 'ok',
          `D ${s.dispatcher.download} · T ${s.dispatcher.transcode} · U ${s.dispatcher.upload}`),
     card('Active jobs', s.dispatcher.active),
     card('Disk reserved', fmtBytes(s.disk.reserved_bytes), '',
@@ -500,6 +514,12 @@ function renderStatus(s) {
   // while paused, the 3h button restarts the 3h window from now
   document.getElementById('pause3h-btn').textContent =
     s.dispatcher.paused ? 'Pause +3h' : 'Pause 3h';
+  // downloads-only pause: independent of the one above
+  const dlRem = s.dispatcher.download_pause_remaining_sec;
+  const resumeDl = document.getElementById('resume-dl-btn');
+  resumeDl.disabled = !s.dispatcher.downloads_paused;
+  resumeDl.textContent = dlRem != null
+    ? `Resume downloads (auto in ${fmtDuration(dlRem)})` : 'Resume downloads';
 }
 
 function renderScan(scan) {

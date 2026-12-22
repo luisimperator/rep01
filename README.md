@@ -65,7 +65,29 @@ The daemon already checks GitHub on startup and flags an update in the dashboard
 - **Scanner**: two-mode. On first run (BULK) it walks the whole Dropbox root once, checkpointing the cursor in SQLite so crashes resume. After completion (DELTA) it only processes changes.
 - **Dispatcher**: one thread owns the job queues. Workers consume from bounded per-stage queues instead of polling the database — fewer duplicate pickups, better SQLite behaviour at scale.
 - **Disk budget** (opt-in): caps staging bytes so a 2TB local disk pointed at a 200TB Dropbox doesn't ENOSPC. Downloaders stall gracefully and log every 5 minutes while waiting.
-- **HTTP status API**: loopback-only (127.0.0.1:9123 by default). Serves the browser dashboard plus JSON endpoints (`/api/status`, `/api/jobs`, `/api/metrics`, `POST /api/pause`, `/api/resume`, `/api/scan-now`, `/api/retry-failed`).
+- **HTTP status API**: loopback-only (127.0.0.1:9123 by default). Serves the browser dashboard plus JSON endpoints (`/api/status`, `/api/jobs`, `/api/metrics`, `POST /api/pause`, `/api/resume`, `/api/pause-downloads`, `/api/resume-downloads`, `/api/scan-now`, `/api/retry-failed`).
+
+### Pausing
+
+There are two independent pauses. Neither one sets, clears or extends the other, and both live in memory only: restarting the daemon (an update included) clears them.
+
+| | Full pause | Downloads-only pause |
+|---|---|---|
+| Stops | downloads, encoding, uploads | Dropbox downloads |
+| Keeps running | only an upload or audio conversion already in progress, which finishes | encoding, WAV→MP3 and uploads of what is already in staging |
+| Dashboard | Pause, Pause 3h, Resume | Pause downloads for 3 hours, Resume downloads |
+| Start | `POST /api/pause` | `POST /api/pause-downloads` |
+| End | `POST /api/resume` | `POST /api/resume-downloads` |
+| `?hours=N` or `?seconds=N` | ends by itself; repeated calls **add up** | ends by itself; repeated calls **set** the time left to N |
+| No parameter | until resumed | until resumed |
+| In `/api/status`, under `dispatcher` | `paused`, `pause_remaining_sec` | `downloads_paused`, `download_pause_remaining_sec` |
+
+A download interrupted by either pause keeps its partial file and continues from there. To free the link for a big transfer from a script:
+
+```
+curl -X POST "http://127.0.0.1:9123/api/pause-downloads?hours=3"
+curl -X POST "http://127.0.0.1:9123/api/resume-downloads"
+```
 
 ## Features
 
