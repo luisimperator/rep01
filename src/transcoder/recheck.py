@@ -8,8 +8,9 @@ This opens each of them once more straight on Dropbox, reading only the header
 (a few MB), and either sends it back in line, or writes down what is wrong.
 
 Runs in the background, one file at a time, and stops while the daemon is
-paused. Only verdicts older than the first run are looked at: a file that comes
-back, is downloaded whole and fails again has had its second chance.
+paused, downloads-only pause included. Only verdicts older than the first run
+are looked at: a file that comes back, is downloaded whole and fails again has
+had its second chance.
 """
 
 from __future__ import annotations
@@ -147,7 +148,10 @@ class CorruptRecheck(threading.Thread):
         """Pace between files and hold while paused. True = shutting down."""
         if self.stop_event.wait(self.BETWEEN_FILES_SEC):
             return True
-        while self.dispatcher is not None and self.dispatcher.is_paused():
+        while self.dispatcher is not None and (
+            # Opening a header is a (small) Dropbox download too.
+            self.dispatcher.is_paused() or self.dispatcher.is_download_paused()
+        ):
             if self.stop_event.wait(5):
                 return True
         return False

@@ -208,6 +208,17 @@ class JobDispatcher(threading.Thread):
         self.paused_since: float | None = None
         self.paused_by: str = ""
 
+        # Download pause (v8.7.0): Dropbox downloads stop while encoding and
+        # uploads carry on with what is already in staging. Its state is
+        # separate from the full pause on purpose: neither one sets, clears or
+        # extends the other. The lock keeps the run loop from expiring a
+        # deadline the API is replacing at that moment.
+        self._download_paused = threading.Event()
+        self._download_pause_until: float | None = None
+        self._download_pause_lock = threading.Lock()
+        self.download_paused_since: float | None = None
+        self.download_paused_by: str = ""
+
         # Convoy mode: when transcode_q is empty AND ≥2 download workers are
         # actively pulling bytes, all 4 workers split the WAN four ways and
         # the transcoder waits ~45 min for any of them to finish. Convoy mode
@@ -397,6 +408,67 @@ class JobDispatcher(threading.Thread):
             logger.info("dispatcher: timed pause expired — resuming pipeline")
             self.resume()
 
+    # -- download pause ---------------------------------------------------
+
+    def pause_downloads(self, duration_sec: float | None = None, by: str = "") -> None:
+        """Stop Dropbox downloads only; encoding and uploads carry on.
+
+        With duration_sec it undoes itself after that long. Unlike pause(),
+        calling it again SETS the time left instead of adding to it, so a
+        script can repeat "3 hours from now" without piling hours up. Without
+        a duration it lasts until resume_downloads().
+        """
+        with self._download_pause_lock:
+            self._download_pause_until = (
+                time.monotonic() + duration_sec if duration_sec else None
+            )
+            if not self._download_paused.is_set():
+                self.download_paused_since = time.time()
+            self.download_paused_by = by or "the daemon"
+            self._download_paused.set()
+        logger.info(
+            "DOWNLOADS PAUSED by %s — %s; encoding and uploads continue",
+            self.download_paused_by,
+            f"they resume by themselves in {duration_sec / 3600:.1f} h" if duration_sec
+            else "until someone resumes them",
+        )
+
+    def resume_downloads(self, by: str = "") -> None:
+        """Let downloads run again. Leaves a full pause as it is."""
+        with self._download_pause_lock:
+            self._clear_download_pause(by or "the daemon")
+
+    def _clear_download_pause(self, by: str) -> None:
+        """Caller holds _download_pause_lock."""
+        if self._download_paused.is_set():
+            hours = (time.time() - (self.download_paused_since or time.time())) / 3600
+            logger.info("DOWNLOADS RESUMED by %s after %.1f h paused", by, hours)
+        self._download_pause_until = None
+        self.download_paused_since = None
+        self.download_paused_by = ""
+        self._download_paused.clear()
+
+    def is_download_paused(self) -> bool:
+        """True while the downloads-only pause is on. Says nothing about the
+        full pause: whoever starts or continues a download checks both."""
+        return self._download_paused.is_set()
+
+    def download_pause_remaining_sec(self) -> float | None:
+        """Seconds until a timed download pause ends; None when it is manual
+        or downloads aren't paused."""
+        until = self._download_pause_until
+        if until is None or not self._download_paused.is_set():
+            return None
+        return max(0.0, until - time.monotonic())
+
+    def _expire_download_pause(self) -> None:
+        """End a timed download pause whose deadline has passed."""
+        with self._download_pause_lock:
+            until = self._download_pause_until
+            if (until is not None and self._download_paused.is_set()
+                    and time.monotonic() >= until):
+                self._clear_download_pause("its timer")
+
     # -- convoy mode -----------------------------------------------------
 
     def register_download_active(self, worker_name: str, job_id: int) -> None:
@@ -514,12 +586,16 @@ class JobDispatcher(threading.Thread):
         while not self.stop_event.is_set():
             try:
                 self._expire_timed_pause()
+                self._expire_download_pause()
                 if not self._paused.is_set():
                     self._adopt_downloaded()
                     # Download queue is the entry point — that's where folder
                     # priority matters. Once a job is past download, the
                     # downstream stages process whatever lands their way.
-                    self._refill(self.download_q, DOWNLOAD_STATES, prioritize_folder=True)
+                    # _refill also admits the fast lane and resumable partials,
+                    # so skipping it holds back every kind of download.
+                    if not self._download_paused.is_set():
+                        self._refill(self.download_q, DOWNLOAD_STATES, prioritize_folder=True)
                     # Video jobs only — audio jobs in DOWNLOADED state route
                     # to audio_transcode_q below.
                     self._refill(self.transcode_q, TRANSCODE_STATES, kind="video")

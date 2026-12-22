@@ -2,6 +2,31 @@
                     HEAVYDROPS TRANSCODER - NOTAS DA VERSÃO
 ================================================================================
 
+Versão: 8.7.0
+Data: 22/12/2026
+--------------------------------------------------------------------------------
+
+Pausar só os downloads
+
+  [FEATURE] Botão "Pause downloads for 3 hours" no dashboard: para de baixar
+        do Dropbox e deixa a internet livre, enquanto a conversão, o
+        WAV→MP3 e os uploads continuam com o que já está no disco. O botão
+        "Resume downloads" volta antes da hora. Clicar de novo coloca o
+        prazo em 3 horas outra vez, não soma.
+  [FEATURE] O download que estava no meio para em segundos, guarda o pedaço
+        já baixado e continua dele depois. Não conta como falha nem gasta
+        tentativa.
+  [FEATURE] API pra scripts: POST /api/pause-downloads?hours=N (ou seconds=N,
+        ou sem nada pra pausar até alguém liberar) e
+        POST /api/resume-downloads. O /api/status ganhou downloads_paused e
+        download_pause_remaining_sec.
+  [FEATURE] As duas pausas são independentes: o Resume normal e o modo noturno
+        não mexem na pausa dos downloads, e o Pause e o Pause +3h continuam
+        como eram. Reiniciar o daemon, inclusive numa atualização, limpa as
+        duas.
+
+================================================================================
+
 Versão: 8.5.1
 Data: 03/12/2026
 --------------------------------------------------------------------------------

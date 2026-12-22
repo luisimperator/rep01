@@ -12,6 +12,8 @@ GET  /api/jobs       — job rows (query: ?state=NEW&limit=50)
 GET  /api/metrics    — aggregated counts + queue depths
 POST /api/pause      — pause dispatcher (in-flight jobs still finish)
 POST /api/resume     — resume dispatcher
+POST /api/pause-downloads  — stop Dropbox downloads only (?hours=N sets the time left)
+POST /api/resume-downloads — let downloads run again
 POST /api/scan-now   — short-circuit the scan_loop sleep
 POST /api/retry-failed — reset FAILED → RETRY_WAIT
 """
@@ -319,6 +321,20 @@ def _build_handler(api: ApiServer):
             if route == "/api/resume":
                 api.dispatcher.resume(by=self._caller())
                 return self._send_json({"ok": True, "paused": False})
+            if route == "/api/pause-downloads":
+                # Dropbox downloads only; encoding and uploads carry on. Same
+                # parameters as /api/pause, but a repeated call SETS the time
+                # left instead of adding to it. Independent of the full pause.
+                api.dispatcher.pause_downloads(_pause_duration_sec(qs), by=self._caller())
+                return self._send_json({
+                    "ok": True,
+                    "downloads_paused": True,
+                    "download_pause_remaining_sec":
+                        api.dispatcher.download_pause_remaining_sec(),
+                })
+            if route == "/api/resume-downloads":
+                api.dispatcher.resume_downloads(by=self._caller())
+                return self._send_json({"ok": True, "downloads_paused": False})
             if route == "/api/scan-now":
                 api.scan_trigger.set()
                 return self._send_json({"ok": True, "triggered": True})
@@ -636,6 +652,8 @@ def _status_payload(api: ApiServer) -> dict:
         "dispatcher": {
             "paused": api.dispatcher.is_paused(),
             "pause_remaining_sec": api.dispatcher.pause_remaining_sec(),
+            "downloads_paused": api.dispatcher.is_download_paused(),
+            "download_pause_remaining_sec": api.dispatcher.download_pause_remaining_sec(),
             "download": depths["download"],
             "transcode": depths["transcode"],
             "upload": depths["upload"],
@@ -1951,6 +1969,21 @@ def _current_stall(api: ApiServer):
     return found if isinstance(found, Stall) else None
 
 
+def _download_pause_detail(api: ApiServer) -> str:
+    """Since when, by whom and until when; '' when downloads aren't paused."""
+    d = api.dispatcher
+    if not d.is_download_paused():
+        return ""
+    left = d.download_pause_remaining_sec()
+    since = d.download_paused_since
+    text = (f"Paused for {_human_duration(time.time() - since)}, by {d.download_paused_by}. "
+            if since else "")
+    return text + (
+        f"Downloads resume by themselves in {_human_duration(left)}."
+        if left is not None else "Click Resume downloads to start them again."
+    )
+
+
 def _lighthouse_payload(api: ApiServer) -> dict:
     """At-a-glance status: green / yellow / red.
 
@@ -2023,6 +2056,7 @@ def _lighthouse_payload(api: ApiServer) -> dict:
         pause_left = None
 
     stall = _current_stall(api)
+    downloads_paused = _download_pause_detail(api)
 
     if paused:
         # Paused on purpose (editing, night mode): queued jobs sit "in
@@ -2037,12 +2071,21 @@ def _lighthouse_payload(api: ApiServer) -> dict:
             f"Resumes by itself in {_human_duration(pause_left)}."
             if pause_left else "Click Resume to continue processing."
         )
+        if downloads_paused:
+            detail += f" Downloads are also paused on their own. {downloads_paused}"
     elif stall is not None:
         # Before this the card read "Long transcode in progress" through days
         # of refused downloads.
         status = "red"
         headline = stall.headline
         detail = stall.detail
+    elif downloads_paused:
+        # On purpose too. Without this, "nothing finished in 6 hours" would
+        # read as Stuck once everything on disk is encoded.
+        status = "yellow"
+        headline = "Downloads paused"
+        detail = (f"Encoding and uploads continue with what is already on disk. "
+                  f"{downloads_paused}")
     elif uptime_sec < 600:
         status = "yellow"
         mins = int(uptime_sec / 60)

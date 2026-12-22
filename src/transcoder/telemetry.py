@@ -233,8 +233,22 @@ class StatusPublisher(threading.Thread):
         ]
         return "\n".join(lines) + "\n"
 
+    def _download_pause_note(self) -> str:
+        """'' unless the downloads-only pause is on."""
+        d = self.dispatcher
+        if d is None or not d.is_download_paused():
+            return ""
+        since, left = d.download_paused_since, d.download_pause_remaining_sec()
+        who = str(d.download_paused_by).split(" (")[0]
+        return (
+            "**downloads paused**"
+            + (f" for {(time.time() - since) / 3600:.1f} h by {who}" if since else "")
+            + (f", {left / 3600:.1f} h left" if left else ", until someone resumes them")
+        )
+
     def _pipeline_line(self) -> str:
         try:
+            downloads = self._download_pause_note()
             if self.dispatcher is not None and self.dispatcher.is_paused():
                 left = self.dispatcher.pause_remaining_sec()
                 since = getattr(self.dispatcher, "paused_since", None)
@@ -243,12 +257,17 @@ class StatusPublisher(threading.Thread):
                     "**paused**"
                     + (f" for {(time.time() - since) / 3600:.1f} h by {who}" if since else "")
                     + (f", {left / 3600:.1f} h left" if left else ", until someone resumes it")
+                    + (f"; {downloads}" if downloads else "")
                 )
             stall = self.stall_monitor.check() if self.stall_monitor is not None else None
         except Exception:
             return "(unavailable)"
         # Stall texts hold numbers only, by design (see stall.py).
-        return f"**{stall.headline}** — {stall.detail}" if stall else "`moving or caught up`"
+        if stall:
+            return f"**{stall.headline}** — {stall.detail}" + (f" ({downloads})" if downloads else "")
+        if downloads:
+            return f"{downloads}; encoding and uploads continue"
+        return "`moving or caught up`"
 
     def _staging_lines(self) -> list[str]:
         """What the daemon itself holds on disk, by kind of file."""

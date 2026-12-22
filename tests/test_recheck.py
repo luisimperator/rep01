@@ -32,7 +32,9 @@ def rig(tmp_path, monkeypatch):
     dbx = MagicMock()
     r = SimpleNamespace(cfg=cfg, db=db, dbx=dbx, stop=threading.Event(), tmp=tmp_path)
     r.paused = {"on": False}
-    disp = SimpleNamespace(is_paused=lambda: r.paused["on"])
+    r.dl_paused = {"on": False}
+    disp = SimpleNamespace(is_paused=lambda: r.paused["on"],
+                           is_download_paused=lambda: r.dl_paused["on"])
     r.job = CorruptRecheck(cfg, db, dbx, r.stop, disp)
     r.job.BETWEEN_FILES_SEC = 0
     r.meta = {}
@@ -124,10 +126,11 @@ def test_dropbox_down_gives_up_the_pass_and_keeps_the_rows(rig):
     assert {rig.db.get_job(i).error_message for i in ids} == {OLD}
 
 
-def test_holds_while_paused_and_stops_on_shutdown(rig, monkeypatch):
+@pytest.mark.parametrize("which", ["paused", "dl_paused"])
+def test_holds_while_paused_and_stops_on_shutdown(rig, monkeypatch, which):
     monkeypatch.setattr(rig.job, "_probe", lambda p: ("bad", "x"))
     _bad(rig, "/A/a.mp4")
-    rig.paused["on"] = True
+    getattr(rig, which)["on"] = True
     t = threading.Thread(target=rig.job.run_pass, daemon=True)
     t.start()
     time.sleep(0.3)
