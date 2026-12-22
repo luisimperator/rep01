@@ -97,6 +97,9 @@ class ActivityRegistry:
         self._lock = threading.Lock()
         self._workers: dict[str, WorkerActivity] = {}
         self._scanner = ScannerActivity()
+        # Last time ANY worker moved a byte or encoded a second. Drives the
+        # "nothing is moving" alarm (stall.py).
+        self.last_progress_at: float = time.time()
 
     # -- worker slots ------------------------------------------------------
 
@@ -118,10 +121,20 @@ class ActivityRegistry:
             wa = self._workers.get(worker)
             if wa is None:
                 return
+            before = (wa.bytes_done, wa.time_sec)
             for k, v in fields.items():
                 if hasattr(wa, k) and v is not None:
                     setattr(wa, k, v)
             wa.last_update = time.time()
+            if wa.bytes_done > before[0] or wa.time_sec > before[1]:
+                self.last_progress_at = wa.last_update
+
+    def touch(self, worker: str) -> None:
+        """Mark a worker as alive during a step without its own counters."""
+        with self._lock:
+            wa = self._workers.get(worker)
+            if wa is not None:
+                wa.last_update = self.last_progress_at = time.time()
 
     def end(self, worker: str) -> None:
         with self._lock:

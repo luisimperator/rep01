@@ -1,14 +1,17 @@
 """Status publisher: push a redacted health snapshot to GitHub on a timer.
 
 The daemon runs on a machine we can't reach directly, so to keep an eye on it
-remotely it periodically publishes a small Markdown snapshot — recent log tail,
-job-state counts, disk free, and any new crash.log content — to a dedicated
+remotely it periodically publishes a small Markdown snapshot (version, what the
+pipeline is doing or why it stopped, job counts, disk free) to a dedicated
 branch in the GitHub repo. A reader (a human or a scheduled assistant session)
 can then pull that one file every few hours and diagnose without anyone copying
 logs by hand.
 
 Design notes:
-  * Off unless ``telemetry.enabled`` AND a token is available. The token is
+  * Numbers only while the repo is public. Log and crash tails name clients and
+    files, so they are added only when GitHub answers, right before publishing,
+    that the repo is private.
+  * On by default, but silent without a token. The token is
     reused from the incidents reporter (or the GITHUB_TOKEN env var), so there
     is usually nothing new to set up.
   * Publishes ONE file per machine: ``<branch>:/telemetry/<pc>-status.md``,
@@ -25,13 +28,17 @@ import logging
 import os
 import shutil
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from .progress import REGISTRY
+from .utils import SUBPROCESS_FLAGS
 
 if TYPE_CHECKING:
     from .config import Config
@@ -82,8 +89,15 @@ class StatusPublisher(threading.Thread):
         stop_event: threading.Event,
         log_dir: Path,
         token: str,
+        stall_monitor=None,
+        dispatcher=None,
     ) -> None:
         super().__init__(name="status-publisher", daemon=True)
+        self.stall_monitor = stall_monitor
+        self.dispatcher = dispatcher
+        # Response headers of the last GitHub call (token scopes are there).
+        self._last_headers: dict[str, str] = {}
+        self._token_scopes: str | None = None
         self.config = config
         self.db = db
         self.stop_event = stop_event
@@ -118,7 +132,10 @@ class StatusPublisher(threading.Thread):
 
     # ------------------------------------------------------------- report body
 
-    def _build_report(self) -> str:
+    def _build_report(self, include_logs: bool = False) -> str:
+        """The snapshot. Without `include_logs` it holds numbers only: no log
+        lines, no file, folder or client names, no error texts. That is the
+        only form that may leave the machine while the repo is public."""
         from . import __version__
 
         now = datetime.now(timezone.utc)
@@ -131,6 +148,7 @@ class StatusPublisher(threading.Thread):
             f"- publisher uptime: `{(time.time() - self._started_at) / 3600:.1f} h` "
             "(time since this daemon process started)"
         )
+        lines.append(f"- pipeline: {self._pipeline_line()}")
 
         # Disk free on the drive that holds the logs/work dir.
         try:
@@ -151,45 +169,108 @@ class StatusPublisher(threading.Thread):
             lines.append(f"- jobs by state: `{counts}`")
             lines.append(f"- jobs total: `{stats.get('total_jobs', 0)}`")
         except Exception as e:
-            lines.append(f"- jobs: (db error: {e})")
-        try:
-            midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-            sav = self.db.get_savings_stats(since=midnight)
-            saved = sav.get("bytes_saved", 0) or 0
-            done = sav.get("jobs", 0) or 0
-            lines.append(
-                f"- today: `{done}` transcodes done, `{_human_bytes(saved)}` saved"
-            )
-        except Exception:
-            pass
+            lines.append(f"- jobs: (db error: {type(e).__name__})")
+        for label, since in (
+            ("today", datetime.now().astimezone().replace(
+                hour=0, minute=0, second=0, microsecond=0)),
+            ("last 7 days", now - timedelta(days=7)),
+        ):
+            try:
+                sav = self.db.get_savings_stats(since=since.astimezone(timezone.utc))
+                lines.append(
+                    f"- {label}: `{sav.get('jobs', 0) or 0}` transcodes done, "
+                    f"`{_human_bytes(sav.get('bytes_saved', 0) or 0)}` saved"
+                )
+            except Exception:
+                pass
+        lines.extend(self._worker_lines())
+        lines.extend(self._update_lines())
 
-        # Crash log: flag whether it grew since the last report.
         crash_path = self.log_dir / "crash.log"
         crash_size = self._crash_size()
-        crash_tail = _tail(crash_path, 60)
         grew = crash_size > self._last_crash_size
+        self._last_crash_size = crash_size
         lines.append("")
-        if not crash_tail:
+        if not crash_size:
             lines.append("## crash.log — empty ✅ (no silent crashes recorded)")
         else:
             flag = " ⚠️ **NEW since last report**" if grew else ""
             lines.append(f"## crash.log — `{_human_bytes(crash_size)}`{flag}")
+
+        if not include_logs:
             lines.append("")
-            lines.append("```")
-            lines.append(crash_tail)
-            lines.append("```")
-        self._last_crash_size = crash_size
+            lines.append("_Log lines and file names are left out while the repo is public._")
+            return "\n".join(lines) + "\n"
 
-        # Recent daemon log tail.
-        lines.append("")
+        if crash_size:
+            lines += ["", "```", _tail(crash_path, 60), "```"]
         n = max(10, int(self._t.log_tail_lines))
-        lines.append(f"## transcoder.log — last {n} lines")
-        lines.append("")
-        lines.append("```")
-        lines.append(_tail(self.log_dir / "transcoder.log", n) or "(no log yet)")
-        lines.append("```")
-
+        lines += [
+            "", f"## transcoder.log — last {n} lines", "", "```",
+            _tail(self.log_dir / "transcoder.log", n) or "(no log yet)", "```",
+        ]
         return "\n".join(lines) + "\n"
+
+    def _pipeline_line(self) -> str:
+        try:
+            if self.dispatcher is not None and self.dispatcher.is_paused():
+                left = self.dispatcher.pause_remaining_sec()
+                return "`paused`" + (f" ({left / 3600:.1f} h left)" if left else "")
+            stall = self.stall_monitor.check() if self.stall_monitor is not None else None
+        except Exception:
+            return "(unavailable)"
+        # Stall texts hold numbers only, by design (see stall.py).
+        return f"**{stall.headline}** — {stall.detail}" if stall else "`moving or caught up`"
+
+    def _worker_lines(self) -> list[str]:
+        """What each worker is doing, without saying to which file."""
+        out = []
+        try:
+            for w in REGISTRY.workers_snapshot():
+                size = f" of {_human_bytes(w['bytes_total'])}" if w["bytes_total"] else ""
+                enc = f" {w['encoder']}" if w["encoder"] else ""
+                out.append(
+                    f"- worker {w['worker']}: `{w['stage']}{enc} {w['percent']:.0f}%{size}`, "
+                    f"{w['elapsed_sec'] / 60:.0f} min in"
+                )
+            quiet = time.time() - REGISTRY.last_progress_at
+            out.append(f"- last byte moved or frame encoded: `{quiet / 60:.0f} min ago`")
+        except Exception:
+            pass
+        return out
+
+    def _update_lines(self) -> list[str]:
+        """Would updates and this report keep working with a private repo?"""
+        out = []
+        try:
+            from .updater import read_status
+            st = read_status(self.db)
+            result = f"failed ({st.error.split(':')[0]})" if st.error else "ok"
+            out.append(f"- update check: `{result}`, latest `{st.latest_tag or '?'}`")
+        except Exception:
+            pass
+        scopes = self._token_scopes
+        if scopes is None:
+            kind = "not checked yet"
+        elif scopes == "":
+            kind = "fine-grained (writing this file proves it can read the code)"
+        else:
+            kind = f"classic, scopes: {scopes}"
+        out.append(f"- GitHub token: `{kind}`")
+        try:
+            r = subprocess.run(["git", "--version"], capture_output=True, text=True,
+                               timeout=10, **SUBPROCESS_FLAGS)
+            out.append(f"- {(r.stdout or '').strip() or 'git: no version'}")
+        except (OSError, subprocess.SubprocessError):
+            out.append("- git: not found")
+        return out
+
+    def _repo_is_private(self) -> bool:
+        """Asked before every snapshot. Anything but a clear yes means no."""
+        status, info = self._request("GET", f"/repos/{self._t.github_repo}")
+        if status == 200:
+            self._token_scopes = self._last_headers.get("x-oauth-scopes", "")
+        return status == 200 and isinstance(info, dict) and info.get("private") is True
 
     # ----------------------------------------------------------- github plumbing
 
@@ -212,6 +293,7 @@ class StatusPublisher(threading.Thread):
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 raw = resp.read().decode("utf-8")
+                self._last_headers = {k.lower(): v for k, v in resp.headers.items()}
                 return resp.status, (json.loads(raw) if raw else None)
         except urllib.error.HTTPError as e:
             try:
@@ -289,7 +371,7 @@ class StatusPublisher(threading.Thread):
         interval = max(60, int(self._t.interval_minutes) * 60)
         while not self.stop_event.is_set():
             try:
-                self._publish(self._build_report())
+                self._publish(self._build_report(include_logs=self._repo_is_private()))
                 logger.debug("telemetry: snapshot published")
             except Exception:
                 logger.warning(

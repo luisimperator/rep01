@@ -784,6 +784,71 @@ class Database:
             )
             return cursor.rowcount
 
+    def requeue_short_clip_skips(self) -> int:
+        """Put back clips marked corrupt only for being a frame or so short.
+
+        Until v8.6.0 the output could differ from the source by 1% of its
+        duration with no minimum, so clips of a few seconds failed over a
+        single frame. Same guards as requeue_priority_skips. Anything requeued
+        here passes the current rule, so it can't come back for this reason.
+        """
+        from .prober import was_short_clip_false_positive
+
+        inactive = [s.value for s in TERMINAL_STATES] + [JobState.FAILED.value]
+        with self.transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT j.id, j.error_message FROM jobs j
+                 WHERE j.state = ?
+                   AND j.error_message LIKE '%Duration mismatch%'
+                   AND j.id = (SELECT MAX(id) FROM jobs x
+                                WHERE x.dropbox_path = j.dropbox_path)
+                   AND NOT EXISTS (
+                        SELECT 1 FROM jobs a
+                         WHERE a.dropbox_path = j.dropbox_path
+                           AND a.id != j.id
+                           AND a.state NOT IN ({",".join("?" * len(inactive))}))
+                """,
+                [JobState.SKIPPED_CORRUPT.value, *inactive],
+            ).fetchall()
+            ids = [r["id"] for r in rows
+                   if was_short_clip_false_positive(r["error_message"])]
+            for job_id in ids:
+                conn.execute(
+                    "UPDATE jobs SET state = ?, retry_count = 0, error_message = NULL, "
+                    "state_changed_at = datetime('now') WHERE id = ?",
+                    (JobState.NEW.value, job_id),
+                )
+            return len(ids)
+
+    def requeue_unretried_audio(self, max_retries: int) -> int:
+        """Give audio jobs the retries they never got.
+
+        Until v8.6.0 an audio job went to FAILED on its first error, and FAILED
+        jobs are only revived when the queue is empty. They are recognizable by
+        a retry count below the limit; a real failure always reaches it.
+        """
+        inactive = [s.value for s in TERMINAL_STATES] + [JobState.FAILED.value]
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE jobs SET state = ?, state_changed_at = datetime('now')
+                 WHERE id IN (
+                    SELECT j.id FROM jobs j
+                     WHERE j.state = ? AND j.kind = 'audio' AND j.retry_count < ?
+                       AND j.id = (SELECT MAX(id) FROM jobs x
+                                    WHERE x.dropbox_path = j.dropbox_path)
+                       AND NOT EXISTS (
+                            SELECT 1 FROM jobs a
+                             WHERE a.dropbox_path = j.dropbox_path
+                               AND a.id != j.id
+                               AND a.state NOT IN ({",".join("?" * len(inactive))}))
+                 )
+                """,
+                [JobState.RETRY_WAIT.value, JobState.FAILED.value, max_retries, *inactive],
+            )
+            return cursor.rowcount
+
     def reset_failed_jobs(self, path_prefix: str | None = None) -> int:
         """
         Reset FAILED jobs to RETRY_WAIT.

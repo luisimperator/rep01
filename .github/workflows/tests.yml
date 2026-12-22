@@ -1,0 +1,37 @@
+name: Tests
+
+# Roda a suíte inteira em todo pull request e, chamado pelo release.yml, antes
+# de cada publicação. O HEAVY7 instala sozinho o que sai no main, então uma
+# versão com teste quebrado não pode virar release.
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    strategy:
+      fail-fast: false
+      matrix:
+        # O daemon roda em Windows; o Linux traz o ffmpeg para os testes que
+        # codificam vídeo de verdade.
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install ffmpeg
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install package
+        run: python -m pip install -q -e . pytest requests
+      - name: Version numbers in sync
+        run: python sync_version.py --check
+      - name: Run tests
+        run: python -m pytest -q

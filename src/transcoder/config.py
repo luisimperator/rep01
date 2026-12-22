@@ -180,6 +180,18 @@ class DiskBudgetSettings(BaseModel):
         ge=1_073_741_824,
         description="Keep at least this many bytes free on the staging filesystem"
     )
+    priority_min_free_fraction: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Fast-lane files may use the reserve down to this fraction of "
+            "min_free_bytes (0.5 = half). A few episodes in flight don't fill "
+            "a disk, and they free the space again minutes later; without it a "
+            "disk just under the floor holds them for days. 1.0 = same floor "
+            "as everything else."
+        )
+    )
     poll_interval_sec: int = Field(
         default=30,
         ge=1,
@@ -677,9 +689,12 @@ class IncidentsSettings(BaseModel):
 class TelemetrySettings(BaseModel):
     """Publish a periodic health snapshot to GitHub for remote monitoring."""
     enabled: bool = Field(
-        default=False,
-        description="Push a redacted status snapshot (log tail, job counts, disk, "
-                    "crashes) to GitHub on a timer so it can be watched remotely."
+        default=True,
+        description="Push a status snapshot to GitHub on a timer so the machine "
+                    "can be watched remotely (needs a GitHub token). While the "
+                    "repo is public it carries numbers only: no log lines, file "
+                    "or folder names. The log and crash tails are added only "
+                    "when GitHub says the repo is private."
     )
     github_repo: str = Field(
         default="luisimperator/rep01",
@@ -1095,7 +1110,19 @@ class Config(BaseModel):
             "to catch ._ files that arrived AFTER a per-folder reorganize "
             "batch already ran. 0 disables the periodic sweep entirely "
             "(only the per-batch hook + manual /api/cleanup-dotunderscore-"
-            "now endpoint will clean). Default 1 = sweep every scan."
+            "now endpoint will clean). Default 1 = after a scan, but never "
+            "more often than cleanup_dot_underscore_min_interval_hours."
+        ),
+    )
+    cleanup_dot_underscore_min_interval_hours: float = Field(
+        default=24.0,
+        ge=0.0,
+        le=720.0,
+        description=(
+            "Least time between two full ._ sweeps. Each one lists the whole "
+            "Dropbox tree (over an hour on a ~1M-file account), so 'every "
+            "scan' meant walking it non-stop. The nightly cold sweep does the "
+            "same pass and counts. 0 = no limit."
         ),
     )
     dot_underscore_target_folder_names: list[str] = Field(
@@ -1237,6 +1264,14 @@ class Config(BaseModel):
         if isinstance(v, str):
             v = os.path.expandvars(os.path.expanduser(v))
         return Path(v)
+
+    def github_token(self) -> str:
+        """The machine's GitHub token, wherever it was configured, or ''."""
+        return (
+            (self.telemetry.github_token or "").strip()
+            or (self.incidents.github_token or "").strip()
+            or os.environ.get("GITHUB_TOKEN", "").strip()
+        )
 
     def is_priority_path(self, dropbox_path: str) -> bool:
         """True when the file falls under a fast-lane pattern (case-insensitive)."""

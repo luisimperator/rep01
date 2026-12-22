@@ -17,6 +17,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 from .database import Database
 
@@ -45,6 +46,48 @@ class DiskBudget:
         # transactions would also work but the lock makes the admit-then-reserve
         # sequence atomic across multiple threads in this process.
         self._lock = threading.Lock()
+        # Jobs waiting for space right now: job_id -> (bytes needed, floor).
+        self._waiting: dict[int, tuple[int, int]] = {}
+        # Start of the current run of denials (time.time()); any grant ends it.
+        self._barred_since: float | None = None
+        self._last_denied_at: float = 0.0
+        self._last_reason: str = ""
+
+    # A run of denials survives short gaps (a worker swapping one waiting job
+    # for another), but not a real break such as a long pause.
+    _BARRED_GAP_SEC = 300.0
+
+    def barred(self) -> dict | None:
+        """Why downloads are being refused right now, or None if they aren't.
+
+        {since, jobs, free_bytes, min_free_bytes, short_bytes, reason}: what
+        the dashboard, self-health and telemetry show (v8.6.0). Before that the
+        only trace of a five-day stop was one INFO line in the log.
+        """
+        with self._lock:
+            if not self._waiting or self._barred_since is None:
+                return None
+            needed, floor = min(self._waiting.values(), key=lambda w: w[0] + w[1])
+            out = {
+                "since": self._barred_since,
+                "jobs": len(self._waiting),
+                "reason": self._last_reason,
+            }
+        free = self._free_on_staging()
+        out["free_bytes"] = free
+        out["min_free_bytes"] = floor
+        # How much must be freed before the easiest waiting job can start.
+        out["short_bytes"] = max(0, floor + needed - free)
+        return out
+
+    def _note_denied(self, job_id: int, size_bytes: int, floor: int, reason: str) -> None:
+        now = time.time()
+        with self._lock:
+            if self._barred_since is None or now - self._last_denied_at > self._BARRED_GAP_SEC:
+                self._barred_since = now
+            self._last_denied_at = now
+            self._last_reason = reason
+            self._waiting[job_id] = (size_bytes, floor)
 
     # --------------------------------------------------------------- admission
 
@@ -55,7 +98,12 @@ class DiskBudget:
             # Staging dir may not exist yet at startup; treat as abundant.
             return max(self.max_staging_bytes, self.min_free_bytes) * 2
 
-    def can_admit(self, size_bytes: int) -> tuple[bool, str | None]:
+    def _floor(self, min_free_scale: float) -> int:
+        return int(self.min_free_bytes * max(0.0, min(1.0, min_free_scale)))
+
+    def can_admit(
+        self, size_bytes: int, min_free_scale: float = 1.0,
+    ) -> tuple[bool, str | None]:
         """
         Check whether `size_bytes` can be safely reserved right now.
 
@@ -64,6 +112,11 @@ class DiskBudget:
         """
         if not self.enabled:
             return True, None
+        if size_bytes <= 0:
+            # Everything is on disk already; refusing would only keep the job
+            # from finishing and freeing its space.
+            return True, None
+        min_free = self._floor(min_free_scale)
         reserved = self.db.total_reserved_bytes()
         if reserved + size_bytes > self.max_staging_bytes:
             return False, (
@@ -71,19 +124,21 @@ class DiskBudget:
                 f"incoming={size_bytes}B, cap={self.max_staging_bytes}B"
             )
         free_after = self._free_on_staging() - size_bytes
-        if free_after < self.min_free_bytes:
+        if free_after < min_free:
             return False, (
                 f"insufficient free space: after={free_after}B < "
-                f"min_free={self.min_free_bytes}B"
+                f"min_free={min_free}B"
             )
         return True, None
 
-    def try_reserve(self, job_id: int, size_bytes: int) -> tuple[bool, str | None]:
+    def try_reserve(
+        self, job_id: int, size_bytes: int, min_free_scale: float = 1.0,
+    ) -> tuple[bool, str | None]:
         """Atomic admit + reserve. Returns (granted, reason_if_denied)."""
         if not self.enabled:
             return True, None
         with self._lock:
-            ok, reason = self.can_admit(size_bytes)
+            ok, reason = self.can_admit(size_bytes, min_free_scale)
             if not ok:
                 return False, reason
             self.db.reserve_disk(job_id, size_bytes)
@@ -102,6 +157,8 @@ class DiskBudget:
         job_id: int,
         size_bytes: int,
         stop_event: threading.Event,
+        interrupt: Callable[[], None] | None = None,
+        min_free_scale: float = 1.0,
     ) -> bool:
         """
         Block until `size_bytes` can be reserved for this job_id.
@@ -109,6 +166,11 @@ class DiskBudget:
         Logs the first stall and then every 5 minutes while the stall lasts,
         to keep operator logs readable for a daemon that might wait hours
         for staging to drain.
+
+        `interrupt` is called about once a second while waiting and may raise
+        to give the slot up (pause, a fast-lane file waiting); the exception
+        reaches the caller. `min_free_scale` lowers the free-space floor for
+        this job (fast lane).
 
         Returns True when the reservation was granted, or False if stop_event
         was signalled while waiting.
@@ -119,29 +181,46 @@ class DiskBudget:
         first_stall = True
         last_log = 0.0
 
-        while not stop_event.is_set():
-            granted, reason = self.try_reserve(job_id, size_bytes)
-            if granted:
-                if not first_stall:
+        try:
+            while not stop_event.is_set():
+                granted, reason = self.try_reserve(job_id, size_bytes, min_free_scale)
+                if granted:
+                    with self._lock:
+                        self._waiting.pop(job_id, None)
+                        # A fast-lane file let in under its lower floor says
+                        # nothing about the backlog still waiting outside.
+                        if size_bytes > 0 and (min_free_scale >= 1.0 or not self._waiting):
+                            self._barred_since = None
+                    if not first_stall:
+                        logger.info(
+                            "disk_budget: admitted job %s (%.2f GB) after waiting",
+                            job_id,
+                            size_bytes / (1024 ** 3),
+                        )
+                    return True
+
+                self._note_denied(
+                    job_id, size_bytes, self._floor(min_free_scale), reason or "",
+                )
+                now = time.monotonic()
+                if first_stall or (now - last_log) > 300.0:
                     logger.info(
-                        "disk_budget: admitted job %s (%.2f GB) after waiting",
+                        "disk_budget: job %s (%.2f GB) stalled — %s",
                         job_id,
                         size_bytes / (1024 ** 3),
+                        reason,
                     )
-                return True
+                    last_log = now
+                    first_stall = False
 
-            now = time.monotonic()
-            if first_stall or (now - last_log) > 300.0:
-                logger.info(
-                    "disk_budget: job %s (%.2f GB) stalled — %s",
-                    job_id,
-                    size_bytes / (1024 ** 3),
-                    reason,
-                )
-                last_log = now
-                first_stall = False
+                next_check = now + self.poll_interval_sec
+                while time.monotonic() < next_check:
+                    if interrupt is not None:
+                        interrupt()
+                    if stop_event.wait(min(1.0, self.poll_interval_sec)):
+                        return False
 
-            if stop_event.wait(self.poll_interval_sec):
-                return False
-
-        return False
+            return False
+        finally:
+            with self._lock:
+                self._waiting.pop(job_id, None)

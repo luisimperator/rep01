@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
@@ -20,6 +21,7 @@ from .dropbox_client import DropboxClient, DropboxFileInfo, DropboxNotFoundError
 
 if TYPE_CHECKING:
     from .database import Database
+    from .verify import SuccessorCheck
 
 logger = logging.getLogger(__name__)
 
@@ -579,11 +581,64 @@ def find_unreorganized_pairs_in_folder(
     return pairs
 
 
+# Originals the last check refused to delete since this process started
+# ((path, reason), newest last). Self-health reports the count.
+KEPT_ORIGINALS: "deque[tuple[str, str]]" = deque(maxlen=200)
+
+# An inconclusive check (network, Dropbox hiccup) is repeated this many times,
+# this far apart, before the original is left alone.
+_CHECK_ATTEMPTS = 3
+_CHECK_RETRY_SEC = 600
+
+
+def _check_successors(
+    entries: list,
+    dir_path: str,
+    parent_path: str,
+    successor_resolver: "Callable[[str], str]",
+    successor_check: "SuccessorCheck",
+) -> list:
+    """Entries whose successor was opened and found equivalent."""
+    approved = []
+    todo = list(entries)
+    for attempt in range(1, _CHECK_ATTEMPTS + 1):
+        unsure = []
+        for entry in todo:
+            backup = dir_path.rstrip('/') + '/' + entry.name
+            successor = parent_path.rstrip('/') + '/' + successor_resolver(entry.name)
+            verdict, why = successor_check(backup, successor)
+            if verdict == "ok":
+                approved.append(entry)
+            elif verdict == "bad":
+                KEPT_ORIGINALS.append((backup, why))
+                logger.error(
+                    f"reorganize: KEEPING original {backup} — its replacement "
+                    f"failed the final check: {why}"
+                )
+            else:
+                unsure.append((entry, why))
+        if not unsure:
+            break
+        if attempt < _CHECK_ATTEMPTS:
+            time.sleep(_CHECK_RETRY_SEC)
+            todo = [e for e, _ in unsure]
+            continue
+        for entry, why in unsure:
+            backup = dir_path.rstrip('/') + '/' + entry.name
+            KEPT_ORIGINALS.append((backup, why))
+            logger.warning(
+                f"reorganize: keeping original {backup} — could not check its "
+                f"replacement after {_CHECK_ATTEMPTS} attempts: {why}"
+            )
+    return approved
+
+
 def schedule_h264_delete(
     dropbox: DropboxClient,
     dir_path: str,
     delay_seconds: int,
     successor_resolver: "Callable[[str], str] | None" = None,
+    successor_check: "SuccessorCheck | None" = None,
 ) -> None:
     """
     Spawn a background daemon thread that sleeps `delay_seconds` and then
@@ -607,6 +662,11 @@ def schedule_h264_delete(
       - Stale schedule lingering after a folder was already cleaned up.
     Pass `None` (default) to disable the check — used for ponto tracinho
     where the items being deleted have no successor by design.
+
+    `successor_check` (v8.6.0, see verify.make_successor_check) goes further
+    than the name: it opens both files on Dropbox and refuses the delete when
+    the successor is unreadable, in the wrong codec or shorter than the
+    original.
 
     Errors are logged, never raised.
     """
@@ -676,10 +736,17 @@ def schedule_h264_delete(
                        if len(skipped_no_successor) > 5 else "")
                 )
 
+            if successor_check is not None and files_to_delete:
+                files_to_delete = _check_successors(
+                    files_to_delete, dir_path, parent_path,
+                    successor_resolver, successor_check,
+                )
+
         if not files_to_delete:
             logger.info(
                 f"reorganize: nothing safe to delete in {dir_path} "
-                f"(skipped {len(skipped_no_successor)} for missing successor)"
+                f"({len(skipped_no_successor)} without a successor; the rest, "
+                f"if any, failed the final check)"
             )
             return
 
@@ -831,7 +898,12 @@ def sweep_dot_underscore_under_root(
     don't abort the sweep.
     """
     try:
-        entries = list(dropbox.list_folder(dropbox_root, recursive=True))
+        # Keep only the ._ files: the full listing is ~1M entries (~800 MB).
+        # Collected before cleaning, since cleaning moves files mid-listing.
+        entries = [
+            e for e in dropbox.list_folder(dropbox_root, recursive=True)
+            if e.name.startswith('._')
+        ]
     except Exception as e:
         logger.warning(f"sweep_dot_underscore: list root failed: {e}")
         return {}

@@ -55,7 +55,7 @@ def test_report_includes_core_sections(tmp_path):
         "2026-06-09 10:00:00 - INFO - Transcode complete: foo.mov\n", encoding="utf-8"
     )
     pub = _make_publisher(tmp_path)
-    report = pub._build_report()
+    report = pub._build_report(include_logs=True)
     assert "HeavyDrops status" in report
     assert "jobs by state" in report and "done=12" in report
     assert "today" in report and "5.0 GB" in report and "saved" in report
@@ -73,7 +73,7 @@ def test_report_flags_new_crash(tmp_path):
         "UNHANDLED EXCEPTION (thread 'transcoder-1')\nRuntimeError: boom\n",
         encoding="utf-8",
     )
-    report = pub._build_report()
+    report = pub._build_report(include_logs=True)
     assert "NEW since last report" in report
     assert "RuntimeError: boom" in report
     # Second report with no further growth → no longer flagged NEW.
@@ -95,3 +95,73 @@ def test_run_exits_when_disabled(tmp_path):
 def test_run_exits_without_token(tmp_path):
     pub = _make_publisher(tmp_path, token="")
     pub.run()  # returns immediately, no network
+
+
+# ----------------------------------------------------- public repo: numbers only
+
+def _leaky_machine(tmp_path):
+    """A machine whose logs, crash file and live jobs all name a client."""
+    (tmp_path / "transcoder.log").write_text("Uploading /Clients/ACME/secret cut.mp4\n")
+    (tmp_path / "crash.log").write_text("OSError: /Clients/ACME/secret cut.mp4\n")
+    pub = _make_publisher(tmp_path)
+    pub.db.get_setting = lambda key, default=None: {
+        "updater.last_error": "HTTPError: /Clients/ACME/secret cut.mp4",
+        "updater.latest_tag": "v1.0.0",
+    }.get(key, default)
+    return pub
+
+
+def test_public_report_has_numbers_but_no_names(tmp_path):
+    from transcoder.progress import REGISTRY
+
+    pub = _leaky_machine(tmp_path)
+    REGISTRY.begin("downloader-0", "download", 7, "/Clients/ACME/secret cut.mp4",
+                   bytes_total=10 * 1024 ** 3)
+    REGISTRY.update("downloader-0", bytes_done=5 * 1024 ** 3)
+    try:
+        report = pub._build_report(include_logs=False)
+    finally:
+        REGISTRY.end("downloader-0")
+    assert "ACME" not in report and "secret" not in report and ".mp4" not in report
+    assert "worker downloader-0: `download 50% of 10.0 GB`" in report
+    assert "done=12" in report and "crash.log — `" in report
+    assert "update check: `failed (HTTPError)`" in report
+
+
+def _run_once(pub, repo_answer):
+    """Run the publisher for one snapshot against a fake GitHub."""
+    sent = []
+
+    def request(method, path, payload=None):
+        if method == "GET" and path == "/repos/luisimperator/rep01":
+            return repo_answer
+        if method == "PUT":
+            import base64
+            sent.append(base64.b64decode(payload["content"]).decode("utf-8"))
+            pub.stop_event.set()
+            return 201, {}
+        return 200, {}
+
+    pub._request = request
+    waits = iter([False])
+    pub.stop_event.wait = lambda _t=None: next(waits, True)
+    pub.run()
+    return sent[0]
+
+
+def test_logs_are_published_only_to_a_private_repo(tmp_path):
+    assert "ACME" in _run_once(_leaky_machine(tmp_path), (200, {"private": True}))
+
+
+def test_public_or_unknown_visibility_means_no_logs(tmp_path):
+    for answer in ((200, {"private": False}), (200, {}), (404, None), (500, None)):
+        assert "ACME" not in _run_once(_leaky_machine(tmp_path), answer), answer
+
+
+def test_stall_reason_is_in_the_report(tmp_path):
+    from transcoder.stall import Stall
+
+    pub = _make_publisher(tmp_path)
+    pub.stall_monitor = SimpleNamespace(check=lambda: Stall(
+        "disk", 0.0, "Downloads stopped: not enough free disk", "For 5 hours."))
+    assert "**Downloads stopped: not enough free disk** — For 5 hours." in pub._build_report()

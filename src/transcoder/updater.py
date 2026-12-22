@@ -9,12 +9,17 @@ enabled, a newer release is also APPLIED in place — ``git pull --ff-only``
 plus ``pip install -e .`` when the manifest changed — and the daemon is asked
 to restart itself so the new code actually loads. With ``auto_apply`` off it
 degrades to the old notify-only behavior (``hd update`` applies manually).
+
+The repo may be private: the machine's GitHub token (the one incident reports
+already use) authenticates both the release check and the pull.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -96,17 +101,33 @@ class UpdateStatus:
     error: str | None
 
 
-def _fetch_latest_tag(github_repo: str, timeout_sec: float) -> str:
+def _fetch_latest_tag(
+    github_repo: str, timeout_sec: float, token: str | None = None,
+) -> str:
     url = f"https://api.github.com/repos/{github_repo}/releases/latest"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "heavydrops-transcoder-updater",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "heavydrops-transcoder-updater",
+    }
+
+    def get(extra: dict[str, str]) -> dict:
+        req = urllib.request.Request(url, headers={**headers, **extra})
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    if token:
+        # A private repo answers 404 to anonymous calls. An expired token gets
+        # 401 even on a public one, so fall back to the anonymous call, which
+        # is what worked before tokens were used here.
+        try:
+            payload = get({"Authorization": f"Bearer {token}"})
+        except urllib.error.HTTPError as e:
+            if e.code not in (401, 403, 404):
+                raise
+            logger.warning("update check: GitHub refused the token (HTTP %s)", e.code)
+            payload = get({})
+    else:
+        payload = get({})
     tag = payload.get("tag_name")
     if not tag:
         raise ValueError("release payload missing tag_name")
@@ -117,11 +138,12 @@ def check_for_update(
     db: Database,
     github_repo: str,
     timeout_sec: float = 5.0,
+    token: str | None = None,
 ) -> UpdateStatus:
     """Run one update check synchronously and persist the result."""
     current = installed_version()
     try:
-        latest = _fetch_latest_tag(github_repo, timeout_sec)
+        latest = _fetch_latest_tag(github_repo, timeout_sec, token)
         available = _normalize_version(latest) > _normalize_version(current)
         _persist(db, latest=latest, available=available, error=None)
         if available:
@@ -165,9 +187,39 @@ def read_status(db: Database) -> UpdateStatus:
 
 # ------------------------------------------------------------------ apply flow
 
+# Where the token is allowed to go, and nowhere else.
+_GITHUB_HTTP = "https://github.com/"
+
+
+def _git_env(token: str | None, allow_prompt: bool) -> dict[str, str]:
+    """Environment for `git pull`, with the token as an HTTP header.
+
+    Passed through GIT_CONFIG_* (git 2.31+) so it never shows up in the command
+    line, the log, the remote URL or .git/config. An older git ignores it and
+    behaves as before.
+    """
+    env = os.environ.copy()
+    if not allow_prompt:
+        # The daemon has nobody to answer a login window; fail instead of hang.
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GCM_INTERACTIVE"] = "never"
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+        try:
+            n = int(env.get("GIT_CONFIG_COUNT") or 0)
+        except ValueError:
+            n = 0
+        env[f"GIT_CONFIG_KEY_{n}"] = f"http.{_GITHUB_HTTP}.extraheader"
+        env[f"GIT_CONFIG_VALUE_{n}"] = f"Authorization: Basic {basic}"
+        env["GIT_CONFIG_COUNT"] = str(n + 1)
+    return env
+
+
 def apply_update(
     install_dir: Path,
     log_fn: Callable[[str], None] = print,
+    token: str | None = None,
+    allow_prompt: bool = True,
 ) -> int:
     """
     Run ``git pull --ff-only`` followed by ``pip install -e .`` when the
@@ -188,7 +240,11 @@ def apply_update(
     pyproject = install_dir / "pyproject.toml"
     before = _digest(pyproject)
 
-    rc = _run(["git", "-C", str(install_dir), "pull", "--ff-only"], log_fn)
+    pull = ["git", "-C", str(install_dir), "pull", "--ff-only"]
+    rc = _run(pull, log_fn, env=_git_env(token, allow_prompt))
+    if rc != 0 and token:
+        log_fn("git pull with the GitHub token failed; trying without it.")
+        rc = _run(pull, log_fn, env=_git_env(None, allow_prompt))
     if rc != 0:
         log_fn("git pull failed; aborting update.")
         return rc
@@ -263,6 +319,7 @@ class AutoUpdater(threading.Thread):
         request_restart: Callable[[str], None] | None = None,
         check_fn: Callable[..., UpdateStatus] | None = None,
         apply_fn: Callable[..., int] | None = None,
+        token: str | None = None,
     ) -> None:
         super().__init__(name="updater", daemon=True)
         self.db = db
@@ -275,6 +332,7 @@ class AutoUpdater(threading.Thread):
         self.request_restart = request_restart
         self._check_fn = check_fn or check_for_update
         self._apply_fn = apply_fn or apply_update
+        self._token = (token or "").strip() or None
         # Version this process is actually RUNNING. installed_version() reads
         # dist-info, which pip rewrites during apply — capture it now so the
         # newer-than comparison stays anchored to the code in memory.
@@ -290,7 +348,9 @@ class AutoUpdater(threading.Thread):
             self.stop_event.wait(self.interval_sec)
 
     def _tick(self) -> None:
-        status = self._check_fn(self.db, self.github_repo, self.timeout_sec)
+        status = self._check_fn(
+            self.db, self.github_repo, self.timeout_sec, token=self._token,
+        )
         if not (status.update_available and status.latest_tag):
             return
         tag = status.latest_tag
@@ -309,7 +369,9 @@ class AutoUpdater(threading.Thread):
         logger.info(
             "auto-update: applying %s (running %s)", tag, self._running_version
         )
-        rc = self._apply_fn(self.install_dir, log_fn=logger.info)
+        rc = self._apply_fn(
+            self.install_dir, log_fn=logger.info, token=self._token, allow_prompt=False,
+        )
         if rc != 0:
             self._skip_tag = tag
             logger.error(
@@ -338,9 +400,11 @@ class AutoUpdater(threading.Thread):
 
 # ---------------------------------------------------------------------- helpers
 
-def _run(argv: list[str], log_fn: Callable[[str], None]) -> int:
+def _run(
+    argv: list[str], log_fn: Callable[[str], None], env: dict[str, str] | None = None,
+) -> int:
     log_fn(f"+ {' '.join(argv)}")
-    proc = subprocess.run(argv, capture_output=True, text=True)
+    proc = subprocess.run(argv, capture_output=True, text=True, env=env)
     if proc.stdout:
         log_fn(proc.stdout.rstrip())
     if proc.stderr:

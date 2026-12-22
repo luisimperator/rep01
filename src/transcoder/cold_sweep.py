@@ -31,7 +31,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from .database import TERMINAL_STATES, JobState
 from .reorganize import (
@@ -52,6 +52,8 @@ from .utils import (
     proxies_folder_root,
 )
 
+from .verify import make_successor_check
+
 if TYPE_CHECKING:
     from .config import Config
     from .database import Database
@@ -59,6 +61,12 @@ if TYPE_CHECKING:
     from .dropbox_client import DropboxClient, DropboxFileInfo
 
 logger = logging.getLogger(__name__)
+
+# Anything that could be half of a pair, on top of config.video_extensions.
+_MEDIA_EXTS = frozenset({
+    ".mp4", ".mov", ".m4v", ".mxf", ".mkv", ".avi", ".mts", ".m2ts", ".webm",
+    ".mpg", ".mpeg", ".wmv", ".wav", ".mp3", ".aif", ".aiff", ".flac", ".m4a",
+})
 
 # Per-list cap on what the dashboard keeps (counts stay exact).
 _MAX_LISTED = 200
@@ -110,31 +118,54 @@ def _days_str(days: float | None) -> str:
     return f"{days:.1f}d" if days is not None else "?d"
 
 
-def _throwaway_roots(
-    entries: list["DropboxFileInfo"],
-) -> dict[str, tuple[str, datetime | None]]:
-    """{root: (kind, newest real date of any file under it)}.
+def _add_throwaway(
+    roots: dict[str, tuple[str, datetime | None]], e: "DropboxFileInfo",
+) -> bool:
+    """Fold one entry into `roots`, {root: (kind, newest real date below it)}.
+    True when the entry sits in a throwaway tree.
 
     Proxy roots win over preview roots (a preview cache inside a Proxies
     tree goes with the tree). /assets/ is never touched, same as the
     scanner.
     """
+    if path_has_assets_segment(e.path):
+        return False
+    root = proxies_folder_root(e.path)
+    kind = "camera/NLE proxy"
+    if root is None:
+        root = premiere_preview_root(e.path)
+        kind = "Premiere preview"
+    if root is None:
+        return False
+    prev_kind, prev_newest = roots.get(root, (kind, None))
+    when = _real_date(e)
+    newest = prev_newest if when is None or (prev_newest and prev_newest >= when) else when
+    roots[root] = (prev_kind, newest)
+    return True
+
+
+def _collect(
+    listing: Iterable["DropboxFileInfo"], config: "Config",
+) -> tuple[int, list["DropboxFileInfo"], dict[str, tuple[str, datetime | None]]]:
+    """(files listed, entries worth keeping, throwaway roots) in one pass.
+
+    Holding the whole listing took ~800 MB on HEAVY7 (1.2M entries). The swap
+    pass pairs media files and the ._ pass looks at ._ files; nothing reads the
+    rest, and a throwaway tree only needs its root and newest date.
+    """
+    media = {e.lower() for e in config.video_extensions}
+    media |= _MEDIA_EXTS
+    n = 0
+    keep: list["DropboxFileInfo"] = []
     roots: dict[str, tuple[str, datetime | None]] = {}
-    for e in entries:
-        if path_has_assets_segment(e.path):
-            continue
-        root = proxies_folder_root(e.path)
-        kind = "camera/NLE proxy"
-        if root is None:
-            root = premiere_preview_root(e.path)
-            kind = "Premiere preview"
-        if root is None:
-            continue
-        prev_kind, prev_newest = roots.get(root, (kind, None))
-        when = _real_date(e)
-        newest = prev_newest if when is None or (prev_newest and prev_newest >= when) else when
-        roots[root] = (prev_kind, newest)
-    return roots
+    for e in listing:
+        n += 1
+        throwaway = _add_throwaway(roots, e)
+        if e.name.startswith("._") or (
+            not throwaway and PurePosixPath(e.name).suffix.lower() in media
+        ):
+            keep.append(e)
+    return n, keep, roots
 
 
 def _folder_busy(db: "Database", parent: str) -> str | None:
@@ -157,7 +188,7 @@ def run_cold_sweep(
     *,
     should_continue: Callable[[], bool] = lambda: True,
     trigger: str = "manual",
-    entries: list["DropboxFileInfo"] | None = None,
+    entries: Iterable["DropboxFileInfo"] | None = None,
     result: ColdSweepResult | None = None,
 ) -> ColdSweepResult:
     """One pass over the tree. Never raises; failures land in the result."""
@@ -177,8 +208,8 @@ def run_cold_sweep(
     try:
         if entries is None:
             logger.info(f"cold sweep: listing {root} ({trigger})")
-            entries = list(dropbox.list_folder(root, recursive=True))
-        res.entries_listed = len(entries)
+            entries = dropbox.list_folder(root, recursive=True)
+        res.entries_listed, entries, throwaway = _collect(entries, config)
         if stop_requested():
             return res
 
@@ -219,7 +250,7 @@ def run_cold_sweep(
 
         # b) throwaway trees: Proxies/ + Premiere Video/Audio Previews.
         if getattr(config.scanner, "delete_throwaway_files", False):
-            for troot, (kind, newest) in sorted(_throwaway_roots(entries).items()):
+            for troot, (kind, newest) in sorted(throwaway.items()):
                 if stop_requested():
                     return res
                 _maybe_delete_throwaway(
@@ -302,16 +333,19 @@ def _swap_folder(config, db, dropbox, parent, slots, res: ColdSweepResult) -> No
     # Backup cleanup only when the WHOLE layout batch in this folder landed
     # (same safety as the live pipeline). Delays unchanged.
     base = parent.rstrip('/') if parent else ''
+    check = make_successor_check(dropbox, config.ffprobe_path)
     if v_pairs and done["video"] == len(v_pairs):
         delay = config.legacy_reorganize_delete_h264_after_seconds
         if delay > 0:
             schedule_h264_delete(dropbox, base + '/h264', delay,
-                                 successor_resolver=_video_successor_name)
+                                 successor_resolver=_video_successor_name,
+                                 successor_check=check)
     if a_pairs and done["audio"] == len(a_pairs):
         delay = config.legacy_reorganize_delete_wav_after_seconds
         if delay > 0:
             schedule_h264_delete(dropbox, base + '/wav', delay,
-                                 successor_resolver=_audio_successor_name)
+                                 successor_resolver=_audio_successor_name,
+                                 successor_check=check)
 
 
 def _maybe_delete_throwaway(config, dropbox, root, kind, newest, min_age, cache, res) -> None:
@@ -417,7 +451,11 @@ class ColdSweepWorker(threading.Thread):
             self.config.cold_sweep.daily_run_at, self.config.cold_sweep.catch_up_hours,
         )
         while not self.stop_event.is_set():
-            manual = self._wake.wait(timeout=30.0)
+            manual = False
+            for _ in range(30):     # 1s slices, so a shutdown doesn't wait 30s
+                manual = self._wake.wait(timeout=1.0)
+                if manual or self.stop_event.is_set():
+                    break
             if self.stop_event.is_set():
                 break
             if manual:

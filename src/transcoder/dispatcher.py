@@ -238,6 +238,19 @@ class JobDispatcher(threading.Thread):
             return False
         return path_matches_any(job.dropbox_path, list(priority.paths or []))
 
+    def job_is_priority(self, job: Job) -> bool:
+        """True when this job belongs to a fast-lane folder."""
+        return self._job_is_priority(job)
+
+    def priority_download_waiting(self) -> bool:
+        """True while a fast-lane file sits in the download queue."""
+        return self.download_q.priority_count > 0
+
+    def downloads_active(self) -> int:
+        """Workers pulling bytes right now (not the ones waiting for disk)."""
+        with self._convoy_lock:
+            return len(self._download_active)
+
     def should_throttle_for_priority(self, worker_name: str) -> bool:
         """True when this backlog download should pause for a fast-lane one.
 
