@@ -25,6 +25,12 @@ class ProbeError(Exception):
     pass
 
 
+class ProbeNotRun(ProbeError):
+    """ffprobe never got to judge the file (timeout, process killed). Says
+    nothing about the file, so it must be tried again, not marked corrupt."""
+    pass
+
+
 @dataclass
 class ProbeResult:
     """Result of video probe."""
@@ -36,7 +42,7 @@ class ProbeResult:
 def probe_video(
     input_path: Path,
     ffprobe_path: str = "ffprobe",
-    timeout: int = 60,
+    timeout: int = 180,
 ) -> ProbeResult:
     """
     Probe video file to get codec and format information.
@@ -57,7 +63,7 @@ def probe_video(
 
     cmd = [
         ffprobe_path,
-        "-v", "quiet",
+        "-v", "error",      # the reason lands in stderr ("moov atom not found")
         "-print_format", "json",
         "-show_format",
         "-show_streams",
@@ -68,18 +74,21 @@ def probe_video(
         result = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout,
             **SUBPROCESS_FLAGS,
         )
 
         if result.returncode != 0:
-            raise ProbeError(f"ffprobe failed: {result.stderr}")
+            reason = (result.stderr or "").strip()
+            if not reason:
+                raise ProbeNotRun(f"ffprobe exited ({result.returncode}) without a reason")
+            raise ProbeError(f"ffprobe failed: {reason[-300:]}")
 
         data = json.loads(result.stdout)
 
     except subprocess.TimeoutExpired:
-        raise ProbeError(f"ffprobe timeout after {timeout}s")
+        raise ProbeNotRun(f"ffprobe timeout after {timeout}s")
     except json.JSONDecodeError as e:
         raise ProbeError(f"Failed to parse ffprobe output: {e}")
     except FileNotFoundError:
@@ -290,6 +299,13 @@ def was_short_clip_false_positive(error_message: str | None) -> bool:
     return diff + 0.05 <= max_duration_drift(max(0.0, expected - 0.05))
 
 
+def was_never_really_corrupt(error_message: str | None) -> bool:
+    """Old SKIPPED_CORRUPT verdicts that said nothing about the file: a frame
+    short on a tiny clip, or ffprobe timing out on a busy machine."""
+    return (was_short_clip_false_positive(error_message)
+            or (error_message or "").startswith("Probe failed: ffprobe timeout"))
+
+
 def frame_count(probe: ProbeResult) -> int | None:
     """Frames in the first video stream, when the container records it."""
     for stream in probe.raw_data.get("streams", []):
@@ -394,7 +410,7 @@ def probe_codec_from_file(
     ]
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
             **SUBPROCESS_FLAGS,
         )
         if result.returncode != 0 or not result.stdout.strip():

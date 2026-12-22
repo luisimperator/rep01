@@ -193,7 +193,7 @@ class TestPreemptionAmongRecordings:
             d._download_active[f"downloader-{i}"] = job_id
             if days is not None:                      # None = backlog download
                 d._priority_ids.add(job_id)
-                d._priority_keys[job_id] = (-(NOW - timedelta(days=days)).timestamp(), "p")
+                d._priority_keys[job_id] = (False, -(NOW - timedelta(days=days)).timestamp(), "p")
         return d
 
     def _wait_new(self, d):

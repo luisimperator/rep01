@@ -760,7 +760,7 @@ class DeepScanWorker:
         ]
         try:
             r = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=60,
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                 **SUBPROCESS_FLAGS,
             )
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:

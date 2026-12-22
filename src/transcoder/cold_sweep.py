@@ -230,13 +230,21 @@ def run_cold_sweep(
         by_parent = index_entries_by_parent(entries)
         grouped: dict[str, dict] = {}
         for layout, key in ((VIDEO_LAYOUT, "video"), (AUDIO_LAYOUT, "audio")):
-            for cand in find_unreorganized_pairs_in_entries(by_parent, layout):
+            outdated: list = []
+            for cand in find_unreorganized_pairs_in_entries(by_parent, layout, outdated):
                 # Nothing inside Proxies/ (Conformer's "H265 Prod" included)
                 # or /assets/ is ever swapped.
                 probe = cand.parent.rstrip("/") + "/x"
                 if proxies_folder_root(probe) or path_has_assets_segment(probe):
                     continue
                 grouped.setdefault(cand.parent, {"video": [], "audio": []})[key] = cand.pairs
+            for pair in outdated:
+                again = _convert_again(db, pair)
+                res.add_deferred(
+                    pair.parent, "swap",
+                    f"{pair.name}: the original was re-exported after its conversion"
+                    + ("; converting the new version" if again else ""),
+                )
 
         for parent in sorted(grouped):
             if stop_requested():
@@ -272,6 +280,26 @@ def run_cold_sweep(
             res.dot_underscore_quarantined,
         )
     return res
+
+
+def _convert_again(db, pair) -> bool:
+    """Queue a re-exported original whose new version was never converted.
+
+    Only when our own scanner had skipped that version because a (now old)
+    copy existed; anything else would be queued again every night.
+    """
+    path = pair.parent.rstrip("/") + "/" + pair.name
+    try:
+        job = db.get_job_by_path(path)
+        if (job is None or job.state != JobState.SKIPPED_ALREADY_EXISTS
+                or job.dropbox_rev != pair.original.rev):
+            return False
+        return db.requeue_revision(
+            job.id, pair.original.rev, int(pair.original.size or 0), _real_date(pair.original),
+        )
+    except Exception as e:
+        logger.warning(f"cold sweep: could not requeue {path}: {e}")
+        return False
 
 
 def _swap_block_reason(config, db, dropbox, parent, min_age, cache) -> str | None:

@@ -266,8 +266,8 @@ class Daemon:
         short_clips = self.db.requeue_short_clip_skips()
         if short_clips:
             logger.info(
-                f"requeued {short_clips} short clip(s) wrongly marked corrupt "
-                f"(output one frame or so shorter than the source)"
+                f"requeued {short_clips} file(s) wrongly marked corrupt "
+                f"(clip a frame short, or ffprobe timed out)"
             )
 
         audio = self.db.requeue_unretried_audio(self.config.watchdog.max_retries)
@@ -914,6 +914,13 @@ class Daemon:
                            exc_info=True)
 
         if sys.platform == "win32":
+            # The helper below never worked on HEAVY7: Task Scheduler takes it
+            # down together with the task it belongs to, and each update left
+            # the daemon off until the 30-minute keepalive (log of 2026-12-07
+            # and 12-22). The keepalive runs outside, so have it knock every
+            # minute until the new version boots and sets it back to 30.
+            self._ensure_keepalive_task(every_min=1)
+
             task = self.config.updater.windows_task_name
             script = (
                 f"$p = Get-Process -Id {os.getpid()} -ErrorAction SilentlyContinue; "
@@ -957,7 +964,7 @@ class Daemon:
         logging.shutdown()
         os._exit(RESTART_EXIT_CODE)
 
-    def _ensure_keepalive_task(self) -> None:
+    def _ensure_keepalive_task(self, every_min: int = 30) -> None:
         """Register the Windows keepalive task that revives a dead daemon.
 
         A second scheduled task ("<task>Keepalive") runs every 30 min and
@@ -975,19 +982,19 @@ class Daemon:
         keepalive = f"{task}Keepalive"
         cmd = [
             "schtasks", "/Create", "/F",
-            "/SC", "MINUTE", "/MO", "30",
+            "/SC", "MINUTE", "/MO", str(every_min),
             "/TN", keepalive,
             "/TR", f'schtasks /Run /TN "{task}"',
         ]
         try:
             r = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=60,
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                 **SUBPROCESS_FLAGS,
             )
             if r.returncode == 0:
                 logger.info(
                     "keepalive task '%s' registered: revives the daemon "
-                    "within 30 min whenever it's down", keepalive,
+                    "within %d min whenever it's down", keepalive, every_min,
                 )
             else:
                 logger.warning(

@@ -46,7 +46,7 @@ def _probe_remote(dropbox: "DropboxClient", ffprobe_path: str, path: str) -> dic
     ]
     try:
         r = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=120, **SUBPROCESS_FLAGS,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, **SUBPROCESS_FLAGS,
         )
         data = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
     except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:

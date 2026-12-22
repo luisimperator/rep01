@@ -393,7 +393,7 @@ class HealthChecker:
             result = subprocess.run(
                 [self.config.ffmpeg_path, "-version"],
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=10,
                 **SUBPROCESS_FLAGS,
             )
@@ -414,7 +414,7 @@ class HealthChecker:
             result = subprocess.run(
                 [self.config.ffprobe_path, "-version"],
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=10,
                 **SUBPROCESS_FLAGS,
             )

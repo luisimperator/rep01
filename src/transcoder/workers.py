@@ -29,7 +29,7 @@ from .dropbox_client import (
 )
 from .encoder_detect import EncoderType, select_best_encoder
 from .ffmpeg_builder import FFmpegCommand, FFmpegCommandBuilder
-from .prober import ProbeError, ProbeResult, frame_count, probe_video, validate_output
+from .prober import ProbeError, ProbeNotRun, ProbeResult, frame_count, probe_video, validate_output
 from .scanner import Scanner
 from .progress import REGISTRY
 from .verify import make_successor_check
@@ -138,6 +138,9 @@ class BaseWorker(threading.Thread):
             except Empty:
                 continue
 
+            job = self._refresh(job)
+            if job is None:
+                continue
             self._current_job = job
             try:
                 self.process_job(job)
@@ -153,6 +156,20 @@ class BaseWorker(threading.Thread):
                 self.dispatcher.mark_done(job.id)
 
         logger.info(f"Worker {self.name} stopped")
+
+    def _refresh(self, job: Job) -> Job | None:
+        """The job as it is in the database now, or None if this stage has
+        nothing left to do on it.
+
+        A job can wait in the in-memory queue for days; meanwhile the scanner
+        may have moved it to a newer revision of the file.
+        """
+        fresh = self.db.get_job(job.id)
+        if fresh is None or fresh.state != job.state:
+            logger.info(f"[{self.name}] job {job.id} changed while queued; skipping")
+            self.dispatcher.mark_done(job.id)
+            return None
+        return fresh
 
     def process_job(self, job: Job) -> None:
         """Process a single job. Override in subclasses."""
@@ -390,6 +407,8 @@ class DownloadWorker(BaseWorker):
             self._handle_not_found(job, e)
             if self.disk_budget is not None:
                 self.disk_budget.release(job.id)
+        except WorkerStop:
+            raise       # shutting down is not a failure of this file
         except Exception as e:
             logger.error(f"[{self.name}] Download failed: {e}")
             self._handle_failure(job, str(e))
@@ -946,6 +965,9 @@ class TranscodeWorker(BaseWorker):
         self.db.update_job_state(job.id, JobState.PROBING)
         try:
             probe_result = probe_video(input_path, self.config.ffprobe_path)
+        except ProbeNotRun as e:
+            # Not a verdict on the file (busy machine, Windows closing).
+            raise ValueError(f"Could not probe: {e}")
         except ProbeError as e:
             raise ValueError(f"Probe failed: {e}")
 
@@ -1783,6 +1805,23 @@ class UploadWorker(BaseWorker):
         if not self.config.upload_to_dropbox:
             logger.info(f"[{self.name}] Upload disabled, marking done: {job.output_path}")
             self.db.update_job_state(job.id, JobState.DONE)
+            return
+
+        # The editors may have exported a new version while this one was being
+        # encoded. An old H.265 with today's date would later pass for the
+        # current one and replace it.
+        now = self.dropbox.get_metadata(job.dropbox_path)
+        now_rev = getattr(now, "rev", None)
+        if isinstance(now_rev, str) and now_rev != job.dropbox_rev:
+            logger.warning(
+                f"[{self.name}] Not uploading job {job.id}: the original changed "
+                f"on Dropbox meanwhile; the new version goes back in line"
+            )
+            self.db.update_job_state(
+                job.id, JobState.STABLE_WAIT,
+                error_message="original changed during processing",
+            )
+            self._cleanup_staging(job)
             return
 
         # Create h265 folder if needed. job.output_path is a Dropbox path

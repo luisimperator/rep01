@@ -412,6 +412,24 @@ def find_unreorganized_pairs(
     return find_unreorganized_pairs_in_entries(entries, layout)
 
 
+# A folder move can restamp files a little apart from each other.
+_OUTDATED_MARGIN = timedelta(minutes=10)
+
+
+def output_is_outdated(original, output) -> bool:
+    """True when the original was replaced after its H.265/MP3 was uploaded.
+
+    Editors re-export under the same name all the time. Pairing by name alone,
+    the swap would put the old version in the new one's place and then delete
+    the new one.
+    """
+    a = getattr(original, "server_modified", None)
+    b = getattr(output, "server_modified", None)
+    if not isinstance(a, datetime) or not isinstance(b, datetime):
+        return False
+    return _to_naive_utc(a) - _to_naive_utc(b) > _OUTDATED_MARGIN
+
+
 def index_entries_by_parent(
     entries: Iterable[DropboxFileInfo],
 ) -> dict[str, dict[str, DropboxFileInfo]]:
@@ -426,10 +444,14 @@ def index_entries_by_parent(
 def find_unreorganized_pairs_in_entries(
     entries: Iterable[DropboxFileInfo] | dict[str, dict[str, DropboxFileInfo]],
     layout: ReorganizeLayout = VIDEO_LAYOUT,
+    outdated: list[PairCandidate] | None = None,
 ) -> list[FolderCandidate]:
     """find_unreorganized_pairs over an already-fetched recursive listing
     (or its index_entries_by_parent), so one tree walk can serve several
-    passes (both layouts, the throwaway sweep, the ._ sweep)."""
+    passes (both layouts, the throwaway sweep, the ._ sweep).
+
+    Pairs whose output is older than the original are left out, and appended
+    to `outdated` when given."""
     by_parent = entries if isinstance(entries, dict) else index_entries_by_parent(entries)
     # Case-insensitive parent lookup, built once: O(1) per subfolder probe
     # instead of scanning every folder (quadratic on a ~1M-entry tree).
@@ -467,12 +489,17 @@ def find_unreorganized_pairs_in_entries(
             # exists under the backup subfolder, the swap was already done.
             if name.lower() in backup_lower:
                 continue
-            pairs.append(PairCandidate(
+            pair = PairCandidate(
                 parent=parent,
                 name=name,
                 original=original,
                 h265=out_match,
-            ))
+            )
+            if output_is_outdated(original, out_match):
+                if outdated is not None:
+                    outdated.append(pair)
+                continue
+            pairs.append(pair)
 
         if pairs:
             candidates.append(FolderCandidate(parent=parent, pairs=pairs))
@@ -571,6 +598,12 @@ def find_unreorganized_pairs_in_folder(
             continue
         if entry.name.lower() in backup_lower:
             # Already reorganized in a previous run.
+            continue
+        if output_is_outdated(entry, out_match):
+            logger.warning(
+                f"reorganize: NOT swapping {parent}/{entry.name} — the original "
+                f"was replaced after this {layout.output_subdir}/ copy was made"
+            )
             continue
         pairs.append(PairCandidate(
             parent=parent,

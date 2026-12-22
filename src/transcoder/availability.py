@@ -63,7 +63,7 @@ def running_process_names() -> set[str] | None:
     try:
         out = subprocess.run(
             ["tasklist", "/fo", "csv", "/nh"],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         names: set[str] = set()
@@ -171,12 +171,12 @@ class AvailabilityWorker(threading.Thread):
                 )
                 if should:
                     if self._paused_by_us and self.dispatcher.is_paused():
-                        self.dispatcher.resume()
+                        self.dispatcher.resume(by="night mode")
                         self._paused_by_us = False
                         logger.info("availability: RESUMING — %s", reason)
                 else:
                     if not self.dispatcher.is_paused():
-                        self.dispatcher.pause()
+                        self.dispatcher.pause(by="night mode")
                         self._paused_by_us = True
                         killed = 0
                         try:

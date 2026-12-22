@@ -120,7 +120,7 @@ def detect_available_encoders(ffmpeg_path: str = "ffmpeg") -> dict[EncoderType, 
         result = subprocess.run(
             [ffmpeg_path, "-hide_banner", "-encoders"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=30,
             **SUBPROCESS_FLAGS,
         )
@@ -188,7 +188,7 @@ def verify_encoder_works(
         result = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=60,
             **SUBPROCESS_FLAGS,
         )

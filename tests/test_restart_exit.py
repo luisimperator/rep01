@@ -62,6 +62,12 @@ class TestExitForRestart:
             _daemon()._exit_for_restart()
 
         assert e.value.code == m.RESTART_EXIT_CODE
+        # First the keepalive is set to knock every minute (it runs outside
+        # this task, unlike the helper), then the helper is tried.
+        keepalive = popens[0][0][0]
+        assert keepalive[:2] == ["schtasks", "/Create"]
+        assert keepalive[keepalive.index("/MO") + 1] == "1"
+        popens = popens[1:]
         assert len(popens) == 1
         flags = popens[0][1]["creationflags"]
         # The invalid pair that killed v8.3.0's helper must never return.

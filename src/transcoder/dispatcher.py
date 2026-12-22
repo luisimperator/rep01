@@ -46,14 +46,23 @@ def _timestamp(value) -> float:
         return 0.0
 
 
+def is_render(path: str) -> bool:
+    """An editor's export (…/render/…). Exports are redone many times a day
+    and nobody edits on their proxy, so in the fast lane they wait for the
+    camera files."""
+    return any(p in ("render", "renders") for p in path.lower().split("/")[:-1])
+
+
 def recency_key(job) -> tuple:
-    """Fast-lane sort key: newest recording first, then path.
+    """Fast-lane sort key: camera files before exports, then newest recording
+    first, then path.
 
     Smaller key = earlier in line. Uses the job's real recording date
     (source_modified), falling back to discovery time for old rows.
     """
     when = getattr(job, "source_modified", None) or getattr(job, "created_at", None)
-    return (-_timestamp(when), getattr(job, "dropbox_path", "") or "")
+    path = getattr(job, "dropbox_path", "") or ""
+    return (is_render(path), -_timestamp(when), path)
 
 
 class JobQueue(Queue):
@@ -195,6 +204,9 @@ class JobDispatcher(threading.Thread):
         # Timed pause: monotonic deadline after which the dispatcher's own
         # loop resumes automatically. None = plain pause (manual resume only).
         self._pause_until: float | None = None
+        # When the current pause began (time.time()) and who asked for it.
+        self.paused_since: float | None = None
+        self.paused_by: str = ""
 
         # Convoy mode: when transcode_q is empty AND ≥2 download workers are
         # actively pulling bytes, all 4 workers split the WAN four ways and
@@ -219,6 +231,8 @@ class JobDispatcher(threading.Thread):
         # the largest backlog of H.264 to chew through (folder-drain priority).
         # Empty until the first census run completes.
         self._folder_priority: dict[str, int] = {}
+        # Whole inputs found in staging, refreshed with _resumable_job_ids.
+        self._complete_inputs: dict[int, tuple[Path, int]] = {}
         self._folder_priority_at: float = 0.0
         self._folder_priority_ttl_sec: float = 60.0
 
@@ -323,7 +337,7 @@ class JobDispatcher(threading.Thread):
         )
         return True
 
-    def pause(self, duration_sec: float | None = None) -> None:
+    def pause(self, duration_sec: float | None = None, by: str = "") -> None:
         """Stop enqueuing new jobs. Workers drain what's already in queues.
 
         With duration_sec the pause undoes itself: the dispatcher's own loop
@@ -344,10 +358,24 @@ class JobDispatcher(threading.Thread):
             self._pause_until = base + duration_sec
         else:
             self._pause_until = None
+        if not self._paused.is_set():
+            self.paused_since = time.time()
+        self.paused_by = by or "the daemon"
         self._paused.set()
+        left = self.pause_remaining_sec()
+        logger.info(
+            "PAUSED by %s — %s", self.paused_by,
+            f"resumes by itself in {left / 3600:.1f} h" if left
+            else "until someone resumes it",
+        )
 
-    def resume(self) -> None:
+    def resume(self, by: str = "") -> None:
         """Resume enqueueing new jobs."""
+        if self._paused.is_set():
+            hours = (time.time() - (self.paused_since or time.time())) / 3600
+            logger.info("RESUMED by %s after %.1f h paused", by or "the daemon", hours)
+        self.paused_since = None
+        self.paused_by = ""
         self._pause_until = None
         self._paused.clear()
 
@@ -487,6 +515,7 @@ class JobDispatcher(threading.Thread):
             try:
                 self._expire_timed_pause()
                 if not self._paused.is_set():
+                    self._adopt_downloaded()
                     # Download queue is the entry point — that's where folder
                     # priority matters. Once a job is past download, the
                     # downstream stages process whatever lands their way.
@@ -650,8 +679,35 @@ class JobDispatcher(threading.Thread):
     # How often the staging folder is re-listed for kept partials.
     _RESUMABLE_TTL_SEC = 30.0
 
+    def _adopt_downloaded(self) -> None:
+        """Send files that are already on disk straight to the encoder.
+
+        A restart puts every downloaded-but-not-encoded job back to NEW, at
+        the end of the backlog. Their inputs filled the disk, the full disk
+        barred the downloads ahead of them, and nothing could move: HEAVY7 had
+        1.45 TB of them on 2026-12-22.
+        """
+        self._resumable_job_ids()
+        for job_id, (path, size) in list(self._complete_inputs.items()):
+            with self._active_lock:
+                if job_id in self._active_set:
+                    continue
+            job = self.db.get_job(job_id)
+            if (job is None or job.state not in DOWNLOAD_STATES
+                    or not size or size != int(job.dropbox_size or 0)):
+                continue
+            self._complete_inputs.pop(job_id, None)
+            self.db.update_job_state(
+                job_id, JobState.DOWNLOADED, local_input_path=str(path),
+            )
+            logger.info(
+                "dispatcher: job %s is already downloaded (%.2f GB on disk) — "
+                "straight to the encoder", job_id, size / (1024 ** 3),
+            )
+
     def _resumable_job_ids(self) -> dict[int, int]:
         """{job_id: partial_bytes} for staging dirs holding a *.partial.
+        Also refreshes _complete_inputs, {job_id: (path, bytes)}.
 
         Partials survive every pause, night window and fast-lane yield. Each
         one is disk space already spent; when the dispatcher kept starting
@@ -663,6 +719,7 @@ class JobDispatcher(threading.Thread):
         if cache is not None and now - cache[0] < self._RESUMABLE_TTL_SEC:
             return cache[1]
         found: dict[int, int] = {}
+        self._complete_inputs = {}
         staging = getattr(self.config, "local_staging_dir", None)
         try:
             for d in Path(staging).iterdir() if staging else []:
@@ -675,6 +732,8 @@ class JobDispatcher(threading.Thread):
                 for f in d.iterdir():
                     if f.name.endswith(".partial"):
                         found[job_id] = found.get(job_id, 0) + f.stat().st_size
+                    elif f.stem == "input":
+                        self._complete_inputs[job_id] = (f, f.stat().st_size)
         except OSError:
             pass
         self._resumable_cache = (now, found)

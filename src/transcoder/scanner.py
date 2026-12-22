@@ -16,9 +16,10 @@ Implements R2 (stability), R4 (h265 exclusion), R5 (min size).
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
 from datetime import datetime, timezone
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from .database import Database, JobState
@@ -279,6 +280,8 @@ class Scanner:
             )
 
         self._recheck_waiting(stats, dry_run, stability_cfg, seen)
+        if not dry_run:
+            self._requeue_parked()
         self.db.mark_delta_pass()
 
     # Per-scan caps on WAITING rechecks (one get_metadata call each). The
@@ -542,7 +545,7 @@ class Scanner:
             return 'skipped_h265_log'
 
         output_path = self._output_path(path)
-        if self.dropbox.file_exists(output_path):
+        if self._has_current_output(file_info, output_path):
             if not dry_run:
                 self._create_skipped_job(file_info, JobState.SKIPPED_ALREADY_EXISTS)
             return 'skipped_exists'
@@ -728,7 +731,7 @@ class Scanner:
             return 'skipped_small'
 
         output_path = self._audio_output_path(path)
-        if self.dropbox.file_exists(output_path):
+        if self._has_current_output(file_info, output_path):
             if not dry_run:
                 self._create_skipped_audio_job(file_info, JobState.SKIPPED_ALREADY_EXISTS)
             return 'skipped_exists'
@@ -762,6 +765,7 @@ class Scanner:
                     state=JobState.NEW,
                     kind="audio",
                     source_modified=_recorded_at(file_info),
+                    on_replaced=self._drop_staging,
                 )
                 self.db.clear_stability_checks(path)
             logger.info(f"New audio job created: {path}")
@@ -791,8 +795,73 @@ class Scanner:
             output_path=self._output_path(file_info.path),
             state=JobState.NEW,
             source_modified=_recorded_at(file_info),
+            on_replaced=self._drop_staging,
         )
         self.db.clear_stability_checks(file_info.path)
+
+    def _has_current_output(self, file_info: DropboxFileInfo, output_path: str) -> bool:
+        """True when the converted copy exists and isn't from an older export."""
+        if not self.dropbox.file_exists(output_path):
+            return False
+        from .reorganize import output_is_outdated
+        try:
+            output = self.dropbox.get_metadata(output_path)
+        except Exception:
+            return True
+        if output_is_outdated(file_info, output):
+            logger.info(f"File re-exported after its conversion, converting again: {file_info.path}")
+            return False
+        return True
+
+    def _drop_staging(self, job_id: int) -> None:
+        """Delete what was downloaded for a revision that no longer exists."""
+        d = Path(self.config.local_staging_dir) / f"job_{job_id}"
+        if d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+
+    # Parked jobs looked at per scan (one metadata call each).
+    _PARKED_LIMIT = 300
+
+    def _requeue_parked(self) -> None:
+        """Bring back jobs parked in STABLE_WAIT because the file changed.
+
+        Nothing ever read that state: Dropbox reports a change once, so the
+        file was only picked up again if it changed again. 2207 were stuck on
+        HEAVY7 by 2026-12-22. A file untouched for the fast lane's minimum age
+        goes back in line at its current revision.
+        """
+        settled = self.config.priority.stability.min_age_sec
+        failures = back = 0
+        for job in self.db.get_jobs_by_state(JobState.STABLE_WAIT, limit=self._PARKED_LIMIT):
+            self._raise_if_stopped()
+            try:
+                info = self.dropbox.get_metadata(job.dropbox_path)
+            except Exception as e:
+                logger.debug(f"parked: metadata failed for job {job.id}: {e}")
+                failures += 1
+                if failures >= 3:
+                    break           # Dropbox unreachable; next scan
+                continue
+            failures = 0
+            if info is None:
+                self.db.update_job_state(
+                    job.id, JobState.SKIPPED_NOT_FOUND,
+                    error_message="gone from Dropbox while parked",
+                )
+                self._drop_staging(job.id)
+                continue
+            changed_at = info.server_modified
+            if changed_at.tzinfo is None:
+                changed_at = changed_at.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - changed_at).total_seconds() < settled:
+                continue
+            if info.rev != job.dropbox_rev or info.size != job.dropbox_size:
+                self._drop_staging(job.id)
+            back += self.db.requeue_revision(
+                job.id, info.rev, info.size, _recorded_at(info),
+            )
+        if back:
+            logger.info(f"parked jobs: {back} changed file(s) back in line")
 
     def _create_skipped_job(
         self,

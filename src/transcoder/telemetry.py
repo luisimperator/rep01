@@ -187,6 +187,12 @@ class StatusPublisher(threading.Thread):
                 )
             except Exception:
                 pass
+        try:
+            why = ", ".join(f"{k}={v}" for k, v in self.db.corrupt_reasons().items())
+            lines.append(f"- marked corrupt, by reason: `{why or 'none'}`")
+        except Exception:
+            pass
+        lines.extend(self._staging_lines())
         lines.extend(self._worker_lines())
         lines.extend(self._update_lines())
 
@@ -219,12 +225,41 @@ class StatusPublisher(threading.Thread):
         try:
             if self.dispatcher is not None and self.dispatcher.is_paused():
                 left = self.dispatcher.pause_remaining_sec()
-                return "`paused`" + (f" ({left / 3600:.1f} h left)" if left else "")
+                since = getattr(self.dispatcher, "paused_since", None)
+                who = str(getattr(self.dispatcher, "paused_by", "")).split(" (")[0]
+                return (
+                    "**paused**"
+                    + (f" for {(time.time() - since) / 3600:.1f} h by {who}" if since else "")
+                    + (f", {left / 3600:.1f} h left" if left else ", until someone resumes it")
+                )
             stall = self.stall_monitor.check() if self.stall_monitor is not None else None
         except Exception:
             return "(unavailable)"
         # Stall texts hold numbers only, by design (see stall.py).
         return f"**{stall.headline}** — {stall.detail}" if stall else "`moving or caught up`"
+
+    def _staging_lines(self) -> list[str]:
+        """What the daemon itself holds on disk, by kind of file."""
+        sizes = {"whole inputs": [0, 0], "partial downloads": [0, 0], "other": [0, 0]}
+        try:
+            for d in Path(self.config.local_staging_dir).iterdir():
+                if not d.is_dir():
+                    continue
+                for f in d.iterdir():
+                    kind = ("partial downloads" if f.name.endswith(".partial")
+                            else "whole inputs" if f.stem == "input" else "other")
+                    sizes[kind][0] += 1
+                    sizes[kind][1] += f.stat().st_size
+        except (OSError, AttributeError, TypeError):
+            return []
+        out = ["- staging: " + ", ".join(
+            f"`{n} {k} ({_human_bytes(b)})`" for k, (n, b) in sizes.items())]
+        from .utils import network_link_mbps
+        mbps = network_link_mbps()
+        if mbps:
+            out.append(f"- network link: `{mbps} Mbps`"
+                       + (" ⚠️ expected 1000" if mbps <= 100 else ""))
+        return out
 
     def _worker_lines(self) -> list[str]:
         """What each worker is doing, without saying to which file."""
@@ -263,7 +298,7 @@ class StatusPublisher(threading.Thread):
         writes = {None: "not tried yet", True: "yes", False: "no"}[self._can_write_files]
         out.append(f"- GitHub token: `{kind}`, can write files: `{writes}`")
         try:
-            r = subprocess.run(["git", "--version"], capture_output=True, text=True,
+            r = subprocess.run(["git", "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                                timeout=10, **SUBPROCESS_FLAGS)
             out.append(f"- {(r.stdout or '').strip() or 'git: no version'}")
         except (OSError, subprocess.SubprocessError):
@@ -376,6 +411,10 @@ class StatusPublisher(threading.Thread):
         """Build and publish one snapshot."""
         private = self._repo_is_private()
         before = self._can_write_files
+        if before is False:
+            # Permissions don't change by themselves; a restart checks again.
+            self._publish_to_issue(self._build_report(include_logs=private))
+            return
         try:
             self._publish(self._build_report(include_logs=private))
             self._can_write_files = True
@@ -410,8 +449,8 @@ class StatusPublisher(threading.Thread):
             return
         try:
             self._ensure_branch()
-        except Exception:
-            logger.warning("telemetry: could not ensure branch exists", exc_info=True)
+        except Exception as e:
+            logger.info("telemetry: no '%s' branch (%s)", self._t.branch, e)
 
         interval = max(60, int(self._t.interval_minutes) * 60)
         while not self.stop_event.is_set():
