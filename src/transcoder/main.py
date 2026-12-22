@@ -681,6 +681,16 @@ class Daemon:
             )
             self.cold_sweep.start()
             self.workers.append(self.cold_sweep)
+        # v8.6.2: second look at the videos once marked unreadable without a
+        # recorded reason.
+        if self.dropbox is not None:
+            from .recheck import CorruptRecheck
+            recheck = CorruptRecheck(
+                self.config, self.db, self.dropbox, self.stop_event,
+                dispatcher=self.dispatcher,
+            )
+            recheck.start()
+            self.workers.append(recheck)
         self.deep_scan = DeepScanWorker(
             self.config, self.db, self.dropbox, self.stop_event,
             dispatcher=self.dispatcher,

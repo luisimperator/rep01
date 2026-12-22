@@ -920,6 +920,31 @@ class Database:
             )
             return True
 
+    def unexplained_corrupt_jobs(self, before: str, mark: str) -> list[int]:
+        """Ids of "Probe failed" verdicts older than `before` (UTC text) that
+        weren't looked at again yet: newest row of each path only, and never
+        when the path has a job in flight. Newest files first."""
+        inactive = [s.value for s in TERMINAL_STATES] + [JobState.FAILED.value]
+        rows = self._get_connection().execute(
+            f"""
+            SELECT j.id FROM jobs j
+             WHERE j.state = ?
+               AND j.error_message LIKE 'Probe failed:%'
+               AND j.error_message NOT LIKE ? || '%'
+               AND COALESCE(j.state_changed_at, j.updated_at, '') <= ?
+               AND j.id = (SELECT MAX(id) FROM jobs x
+                            WHERE x.dropbox_path = j.dropbox_path)
+               AND NOT EXISTS (
+                    SELECT 1 FROM jobs a
+                     WHERE a.dropbox_path = j.dropbox_path
+                       AND a.id != j.id
+                       AND a.state NOT IN ({",".join("?" * len(inactive))}))
+             ORDER BY j.id DESC
+            """,
+            [JobState.SKIPPED_CORRUPT.value, mark, before, *inactive],
+        ).fetchall()
+        return [r['id'] for r in rows]
+
     def corrupt_reasons(self) -> dict[str, int]:
         """SKIPPED_CORRUPT jobs by kind of verdict (no names or paths)."""
         rows = self._get_connection().execute(
@@ -927,6 +952,7 @@ class Database:
             SELECT CASE
                      WHEN error_message LIKE '%Duration mismatch%' THEN 'output cut short'
                      WHEN error_message LIKE 'Probe failed: ffprobe timeout%' THEN 'ffprobe timeout'
+                     WHEN error_message LIKE 'Rechecked:%' THEN 'confirmed unreadable'
                      WHEN error_message LIKE 'Probe failed:%' THEN 'unreadable file'
                      ELSE 'other' END AS why, COUNT(*) AS n
               FROM jobs WHERE state = ? GROUP BY why ORDER BY n DESC
