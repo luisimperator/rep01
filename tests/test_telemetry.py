@@ -146,7 +146,8 @@ def _run_once(pub, repo_answer):
     waits = iter([False])
     pub.stop_event.wait = lambda _t=None: next(waits, True)
     pub.run()
-    return sent[0]
+    assert sent, "nothing published"
+    return "".join(sent)
 
 
 def test_logs_are_published_only_to_a_private_repo(tmp_path):
@@ -165,3 +166,33 @@ def test_stall_reason_is_in_the_report(tmp_path):
     pub.stall_monitor = SimpleNamespace(check=lambda: Stall(
         "disk", 0.0, "Downloads stopped: not enough free disk", "For 5 hours."))
     assert "**Downloads stopped: not enough free disk** — For 5 hours." in pub._build_report()
+
+
+def test_token_without_file_access_keeps_one_issue_up_to_date(tmp_path):
+    """Same privacy rule, one issue edited in place, never a comment."""
+    pub = _leaky_machine(tmp_path)
+    calls = []
+
+    def request(method, path, payload=None):
+        calls.append((method, path.split("?")[0]))
+        if path == "/repos/luisimperator/rep01":
+            return 200, {"private": False}
+        if method == "PUT":
+            return 403, {"message": "Resource not accessible"}
+        if method in ("POST", "PATCH"):
+            assert "ACME" not in payload["body"]
+            assert "can write files: `no`" in payload["body"]
+            return (201, {"number": 9}) if method == "POST" else (200, {})
+        return 200, []
+
+    pub._request = request
+    pub._snapshot()
+    pub._snapshot()
+    writes = [c for c in calls if c[0] in ("POST", "PATCH")]
+    assert writes == [("POST", "/repos/luisimperator/rep01/issues"),
+                      ("PATCH", "/repos/luisimperator/rep01/issues/9")]
+
+
+def test_first_report_already_says_it_can_write(tmp_path):
+    sent = _run_once(_leaky_machine(tmp_path), (200, {"private": False}))
+    assert "can write files: `yes`" in sent

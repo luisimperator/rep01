@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
+ISSUE_LABEL = "telemetry"
 
 
 def _tail(path: Path, max_lines: int, max_bytes: int = 96 * 1024) -> str:
@@ -98,6 +99,9 @@ class StatusPublisher(threading.Thread):
         # Response headers of the last GitHub call (token scopes are there).
         self._last_headers: dict[str, str] = {}
         self._token_scopes: str | None = None
+        # None until the first attempt to write the snapshot file.
+        self._can_write_files: bool | None = None
+        self._issue_number: int | None = None
         self.config = config
         self.db = db
         self.stop_event = stop_event
@@ -253,10 +257,11 @@ class StatusPublisher(threading.Thread):
         if scopes is None:
             kind = "not checked yet"
         elif scopes == "":
-            kind = "fine-grained (writing this file proves it can read the code)"
+            kind = "fine-grained"
         else:
             kind = f"classic, scopes: {scopes}"
-        out.append(f"- GitHub token: `{kind}`")
+        writes = {None: "not tried yet", True: "yes", False: "no"}[self._can_write_files]
+        out.append(f"- GitHub token: `{kind}`, can write files: `{writes}`")
         try:
             r = subprocess.run(["git", "--version"], capture_output=True, text=True,
                                timeout=10, **SUBPROCESS_FLAGS)
@@ -343,6 +348,46 @@ class StatusPublisher(threading.Thread):
         if st not in (200, 201):
             raise RuntimeError(f"PUT {path} → HTTP {st}: {resp}")
 
+    def _publish_to_issue(self, content: str) -> None:
+        """Fallback for a token that may open issues but not write files: keep
+        the snapshot in the body of ONE issue, edited in place (no comments)."""
+        repo = self._t.github_repo
+        title = f"[telemetry] {self._pc()} status"
+        if self._issue_number is None:
+            st, found = self._request(
+                "GET", f"/repos/{repo}/issues?state=open&labels={ISSUE_LABEL}&per_page=100")
+            for issue in found if st == 200 and isinstance(found, list) else []:
+                if issue.get("title") == title:
+                    self._issue_number = int(issue["number"])
+        if self._issue_number is not None:
+            st, _ = self._request(
+                "PATCH", f"/repos/{repo}/issues/{self._issue_number}", {"body": content})
+            if st == 200:
+                return
+            self._issue_number = None
+        st, new = self._request(
+            "POST", f"/repos/{repo}/issues",
+            {"title": title, "body": content, "labels": [ISSUE_LABEL]})
+        if st != 201 or not isinstance(new, dict):
+            raise RuntimeError(f"could not write the status issue (HTTP {st})")
+        self._issue_number = int(new["number"])
+
+    def _snapshot(self) -> None:
+        """Build and publish one snapshot."""
+        private = self._repo_is_private()
+        before = self._can_write_files
+        try:
+            self._publish(self._build_report(include_logs=private))
+            self._can_write_files = True
+        except RuntimeError as e:
+            self._can_write_files = False
+            logger.info("telemetry: %s; using an issue instead", e)
+            self._publish_to_issue(self._build_report(include_logs=private))
+            return
+        if before is not True:
+            # The report just sent was written before we knew this.
+            self._publish(self._build_report(include_logs=private))
+
     # ---------------------------------------------------------------- thread loop
 
     def run(self) -> None:
@@ -371,7 +416,7 @@ class StatusPublisher(threading.Thread):
         interval = max(60, int(self._t.interval_minutes) * 60)
         while not self.stop_event.is_set():
             try:
-                self._publish(self._build_report(include_logs=self._repo_is_private()))
+                self._snapshot()
                 logger.debug("telemetry: snapshot published")
             except Exception:
                 logger.warning(

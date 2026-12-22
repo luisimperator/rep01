@@ -19,7 +19,9 @@ from transcoder.database import Database, JobState  # noqa: E402
 from transcoder.dispatcher import DOWNLOAD_STATES, JobDispatcher  # noqa: E402
 
 ROOT = "/HeavyDrops"
-GB = 1024 ** 3
+# Partials are created with truncate(): sparse on Linux, but Windows really
+# allocates the bytes, and 100+ "GB" of them filled the CI machine's disk.
+GB = 1024 ** 2 if sys.platform == "win32" else 1024 ** 3
 
 
 def _cfg(tmp_path, **kw):
