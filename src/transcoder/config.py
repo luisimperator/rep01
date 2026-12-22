@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 
 def path_matches_any(path: str, patterns: list[str]) -> bool:
@@ -174,9 +175,9 @@ class DiskBudgetSettings(BaseModel):
         description="Soft cap on total bytes reserved by in-flight downloads"
     )
     min_free_bytes: int = Field(
-        default=1_200_000_000_000,  # 1.2 TB — conservative for 2 TB staging disks;
-                                    # leaves room for transcoded outputs, OS overhead,
-                                    # page file, and recycle bin without ENOSPC.
+        default=500_000_000_000,    # room for transcoded outputs, page file and
+                                    # recycle bin. Was 1.2 TB until v8.6.1, which
+                                    # kept HEAVY7's 4 TB disk nearly idle.
         ge=1_073_741_824,
         description="Keep at least this many bytes free on the staging filesystem"
     )
@@ -825,6 +826,9 @@ class CoordinationSettings(BaseModel):
 class Config(BaseModel):
     """Main configuration model."""
 
+    # File this config was read from (set by load_config).
+    _source_path: Path | None = PrivateAttr(default=None)
+
     # Dropbox settings
     # Auth supports two modes:
     #   1) Short-lived access token (legacy):  dropbox_token only.
@@ -1305,9 +1309,11 @@ def load_config(config_path: Path | str | None = None) -> Config:
     # Try loading from file. Always read as UTF-8: on Windows `open()` defaults
     # to the system code page (cp1252) and will choke on any non-ASCII byte or
     # a UTF-8 BOM the installer/notepad may have written.
+    source: Path | None = None
     if config_path:
         config_path = Path(config_path)
         if config_path.exists():
+            source = config_path
             with open(config_path, 'r', encoding='utf-8-sig') as f:
                 config_data = yaml.safe_load(f) or {}
     else:
@@ -1320,14 +1326,51 @@ def load_config(config_path: Path | str | None = None) -> Config:
         ]
         for path in default_paths:
             if path.exists():
+                source = path
                 with open(path, 'r', encoding='utf-8-sig') as f:
                     config_data = yaml.safe_load(f) or {}
                 break
 
     # Create config with defaults and overrides
     config = Config(**config_data)
+    config._source_path = source.resolve() if source else None
 
     return config
+
+
+# min_free_bytes default until v8.6.0, also written out in config.example.yaml.
+_OLD_DISK_RESERVE = 1_200_000_000_000
+
+
+def lower_old_disk_reserve(config: Config) -> bool:
+    """Move a machine still on the old 1.2 TB reserve to the new default.
+
+    Changes the running config and its config.yaml. Any other value was a
+    choice and is left alone. Returns False when the file still holds the old
+    value (couldn't be written), so the caller can try again next time.
+    """
+    budget = config.disk_budget
+    if budget.min_free_bytes != _OLD_DISK_RESERVE:
+        return True
+    new = DiskBudgetSettings.model_fields["min_free_bytes"].default
+    budget.min_free_bytes = new
+    path = config._source_path
+    if path is None:
+        return True
+    try:
+        # Bytes in, bytes out: keeps the file's BOM and line endings.
+        old = path.read_bytes()
+        text = re.sub(
+            rb"(?m)^([ \t]+min_free_bytes[ \t]*:[ \t]*)1_?200_?000_?000_?000\b",
+            lambda m: m.group(1) + str(new).encode(), old,
+        )
+        if text != old:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_bytes(text)
+            os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
 
 
 def save_example_config(path: Path) -> None:

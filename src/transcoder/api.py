@@ -310,14 +310,14 @@ def _build_handler(api: ApiServer):
                 # Optional timed pause: /api/pause?hours=3 (or seconds=N)
                 # auto-resumes when the deadline passes; no params = plain
                 # pause until an explicit /api/resume.
-                api.dispatcher.pause(_pause_duration_sec(qs))
+                api.dispatcher.pause(_pause_duration_sec(qs), by=self._caller())
                 return self._send_json({
                     "ok": True,
                     "paused": True,
                     "pause_remaining_sec": api.dispatcher.pause_remaining_sec(),
                 })
             if route == "/api/resume":
-                api.dispatcher.resume()
+                api.dispatcher.resume(by=self._caller())
                 return self._send_json({"ok": True, "paused": False})
             if route == "/api/scan-now":
                 api.scan_trigger.set()
@@ -408,6 +408,14 @@ def _build_handler(api: ApiServer):
                 threading.Timer(1.5, lambda: os._exit(0)).start()
                 return self._send_json({"ok": True, "restarting_in_sec": 14})
             self.send_error(404, "not found")
+
+        def _caller(self) -> str:
+            """Who is asking, for the pause log: 'a browser (127.0.0.1)' or
+            'curl/8.5.0 (172.20.0.2)'."""
+            agent = (self.headers.get("User-Agent") or "unknown program").strip()
+            agent = "a browser" if "Mozilla/" in agent else agent.split()[0][:40]
+            agent = "".join(c for c in agent if c.isprintable())
+            return f"{agent} ({self.client_address[0]})"
 
         def _read_json_body(self) -> dict:
             try:
@@ -523,7 +531,23 @@ _totals_lock = threading.Lock()
 
 
 def _cached_totals(api: "ApiServer", key: tuple, compute):
-    """`compute()` at most once per TTL per key; stale while one refreshes."""
+    """`compute()` at most once per TTL per key.
+
+    An expired value is still returned at once and refreshed in the background:
+    on HEAVY7 one recount can take from 5s to over 3 minutes, and some request
+    always ended up being the one that waited.
+    """
+    def refresh():
+        try:
+            value = compute()
+            with _totals_lock:
+                slot["value"] = value
+                slot["at"] = time.time()
+            return value
+        finally:
+            with _totals_lock:
+                slot["refreshing"] = False
+
     with _totals_lock:
         cache = api.__dict__.setdefault("_totals_cache", {})
         slot = cache.setdefault(key, {"at": 0.0, "value": None, "refreshing": False})
@@ -532,15 +556,17 @@ def _cached_totals(api: "ApiServer", key: tuple, compute):
         if fresh or (value is not None and slot["refreshing"]):
             return value
         slot["refreshing"] = True
-    try:
-        value = compute()
-        with _totals_lock:
-            slot["value"] = value
-            slot["at"] = time.time()
-        return value
-    finally:
-        with _totals_lock:
-            slot["refreshing"] = False
+    if value is None:
+        return refresh()
+
+    def in_background():
+        try:
+            refresh()
+        except Exception:
+            logger.debug("dashboard totals refresh failed", exc_info=True)
+
+    threading.Thread(target=in_background, name="totals-refresh", daemon=True).start()
+    return value
 
 
 def _cached_db_stats(api: "ApiServer") -> dict:
@@ -1741,7 +1767,7 @@ def _kill_all_ffmpeg() -> int:
         try:
             r = _sp.run(
                 ["taskkill", "/F", "/IM", "ffmpeg.exe"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             )
             # taskkill prints "SUCCESS: ..." per process killed
             return r.stdout.count("SUCCESS")
@@ -2003,7 +2029,11 @@ def _lighthouse_payload(api: ApiServer) -> dict:
         # flight" and nothing finishes — that is not a stuck pipeline.
         status = "yellow"
         headline = "Paused"
-        detail = (
+        since = getattr(api.dispatcher, "paused_since", None)
+        if isinstance(since, (int, float)):
+            detail = (f"For {_human_duration(time.time() - since)}, "
+                      f"by {api.dispatcher.paused_by}. ")
+        detail += (
             f"Resumes by itself in {_human_duration(pause_left)}."
             if pause_left else "Click Resume to continue processing."
         )

@@ -46,6 +46,9 @@ class DiskBudget:
         # transactions would also work but the lock makes the admit-then-reserve
         # sequence atomic across multiple threads in this process.
         self._lock = threading.Lock()
+        # Granted downloads: job_id -> (bytes granted, bytes its folder held
+        # at that moment). See _still_to_write.
+        self._granted: dict[int, tuple[int, int]] = {}
         # Jobs waiting for space right now: job_id -> (bytes needed, floor).
         self._waiting: dict[int, tuple[int, int]] = {}
         # Start of the current run of denials (time.time()); any grant ends it.
@@ -77,7 +80,7 @@ class DiskBudget:
         out["free_bytes"] = free
         out["min_free_bytes"] = floor
         # How much must be freed before the easiest waiting job can start.
-        out["short_bytes"] = max(0, floor + needed - free)
+        out["short_bytes"] = max(0, floor + needed + self._still_to_write() - free)
         return out
 
     def _note_denied(self, job_id: int, size_bytes: int, floor: int, reason: str) -> None:
@@ -97,6 +100,32 @@ class DiskBudget:
         except (FileNotFoundError, OSError):
             # Staging dir may not exist yet at startup; treat as abundant.
             return max(self.max_staging_bytes, self.min_free_bytes) * 2
+
+    def _on_disk(self, job_id: int) -> int:
+        """Bytes in this job's staging folder."""
+        total = 0
+        try:
+            for f in (self.staging_dir / f"job_{job_id}").iterdir():
+                total += f.stat().st_size
+        except OSError:
+            pass
+        return total
+
+    def _still_to_write(self) -> int:
+        """Bytes already granted to other downloads but not on disk yet.
+
+        Free space doesn't show them. Without this, four 100 GB downloads
+        starting together each saw the same free space and all got in, going
+        300 GB below the reserve.
+        """
+        total = 0
+        for job_id, (granted, start) in list(self._granted.items()):
+            left = granted - max(0, self._on_disk(job_id) - start)
+            if left > 0:
+                total += left
+            else:
+                self._granted.pop(job_id, None)
+        return total
 
     def _floor(self, min_free_scale: float) -> int:
         return int(self.min_free_bytes * max(0.0, min(1.0, min_free_scale)))
@@ -123,7 +152,7 @@ class DiskBudget:
                 f"staging budget exhausted: reserved={reserved}B, "
                 f"incoming={size_bytes}B, cap={self.max_staging_bytes}B"
             )
-        free_after = self._free_on_staging() - size_bytes
+        free_after = self._free_on_staging() - self._still_to_write() - size_bytes
         if free_after < min_free:
             return False, (
                 f"insufficient free space: after={free_after}B < "
@@ -142,9 +171,12 @@ class DiskBudget:
             if not ok:
                 return False, reason
             self.db.reserve_disk(job_id, size_bytes)
+            if size_bytes > 0:
+                self._granted[job_id] = (size_bytes, self._on_disk(job_id))
             return True, None
 
     def release(self, job_id: int) -> None:
+        self._granted.pop(job_id, None)
         if not self.enabled:
             return
         try:

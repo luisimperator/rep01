@@ -31,6 +31,7 @@ class FakeDropbox(DropboxClient):
 
     def __init__(self, files):
         self.files = dict(files)
+        self.downloads = []
 
     def _info(self, path):
         when = datetime.now() - timedelta(days=400)
@@ -61,7 +62,22 @@ class FakeDropbox(DropboxClient):
     def create_folder(self, path):
         return True
 
+    def file_exists(self, path):
+        return path in self.files
+
+    def move_file(self, src, dst, allow_overwrite=False):
+        self.files[dst] = self.files.pop(src)
+        return True
+
+    def read_text_file(self, path, encoding="utf-8"):
+        return self.files[path].decode(encoding) if path in self.files else None
+
+    def write_text_file(self, path, content, encoding="utf-8"):
+        self.files[path] = content.encode(encoding)
+        return True
+
     def download_file_with_rev_check(self, path, local, progress_callback=None, **k):
+        self.downloads.append(path)
         local.write_bytes(self.files[path])
         if progress_callback:
             progress_callback(len(self.files[path]), len(self.files[path]))
@@ -95,23 +111,45 @@ def test_daemon_boots_converts_and_answers(tmp_path, monkeypatch):
         database_path=tmp_path / "t.db", lockfile_path=tmp_path / "lock",
         encoder_preference="cpu", api={"port": port}, updater={"enabled": False},
         disk_budget={"enabled": True, "min_free_bytes": 1 << 30},
-        dispatcher={"poll_interval_sec": 0.5},
+        dispatcher={"poll_interval_sec": 0.5}, low_bitrate_skip_mbps_per_megapixel=0,
+        # Never due while the test runs.
+        cold_sweep={"daily_run_at": (datetime.now() + timedelta(hours=2)).strftime("%H:%M")},
     )
     d = main_mod.Daemon(cfg)
     d.setup()
     try:
         d.db.create_job(video, "r1", len(dbx.files[video]),
                         f"{ROOT}/Podfactory/ep1/h265/cam.mp4")
+        # A file downloaded before the restart, which only a full disk stands
+        # in front of: it must reach the encoder without a new download.
+        for i in range(40):
+            d.db.create_job(f"{ROOT}/Queue/{i}.mp4", "r1", 10 ** 9, "o")
+        left = f"{ROOT}/Backlog/old.mp4"
+        dbx.files[left] = dbx.files[video]
+        behind = d.db.create_job(left, "r1", len(dbx.files[left]), f"{ROOT}/Backlog/h265/old.mp4")
+        staged = tmp_path / "staging" / f"job_{behind.id}"
+        staged.mkdir(parents=True)
+        (staged / "input.mp4").write_bytes(dbx.files[left])
+        d.disk_budget.min_free_bytes = 1 << 60
+        d.config.disk_budget.priority_min_free_fraction = 0.0
         d.start_workers()
         end = time.monotonic() + 40
         job = None
         while time.monotonic() < end:
             job = d.db.get_job_by_path(video)
-            if job.state == JobState.DONE:
+            if job.state == d.db.get_job(behind.id).state == JobState.DONE:
                 break
             time.sleep(0.2)
         assert job.state == JobState.DONE, (job.state, job.error_message)
         assert f"{ROOT}/Podfactory/ep1/h265/cam.mp4" in dbx.files
+        assert d.db.get_job(behind.id).state == JobState.DONE
+        assert left not in dbx.downloads and video in dbx.downloads
+        # Backlog, cold for over a year: swapped, with the original backed up.
+        end = time.monotonic() + 10
+        while f"{ROOT}/Backlog/h264/old.mp4" not in dbx.files and time.monotonic() < end:
+            time.sleep(0.1)
+        assert dbx.files[f"{ROOT}/Backlog/h264/old.mp4"] == src.read_bytes()
+        assert dbx.files[left] != src.read_bytes()
         assert video in dbx.files          # fast lane: the original stays put
 
         assert d.stall_monitor.check() is None

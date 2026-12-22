@@ -209,6 +209,7 @@ class SelfHealthAgent(threading.Thread):
             self._check_dropbox_connectivity(),
             self._check_progress(),
             self._check_kept_originals(),
+            self._check_network_link(),
         ]
 
         summary = self._summarize(results, elapsed=time.time() - started)
@@ -245,6 +246,21 @@ class SelfHealthAgent(threading.Thread):
             return CheckResult("progress", True, "pipeline moving, paused or caught up")
         self._stall = stall
         return self._stall_result(stall)
+
+    def _check_network_link(self) -> CheckResult:
+        from .utils import network_link_mbps
+        mbps = network_link_mbps()
+        if mbps is None:
+            return CheckResult("network", True, "link speed unknown")
+        if mbps > 100:
+            return CheckResult("network", True, f"link at {mbps} Mbps")
+        return CheckResult(
+            "network", False,
+            f"network card connected at only {mbps} Mbps, which caps downloads "
+            f"at about {mbps // 9} MB/s. Usually the cable or the switch port; "
+            f"unplugging and plugging it back often restores 1000",
+            needs_human=True, title="network card connected at 100 Mbps",
+        )
 
     def _check_kept_originals(self) -> CheckResult:
         """Originals not deleted because their H.265 failed the last check."""
@@ -390,7 +406,7 @@ class SelfHealthAgent(threading.Thread):
         if success_rate < 0.10 and failed >= 5:
             actions = []
             try:
-                self.dispatcher.pause()
+                self.dispatcher.pause(by="self-health (transcodes failing)")
                 actions.append("paused dispatcher")
             except Exception as e:
                 actions.append(f"could not pause dispatcher: {e}")

@@ -34,7 +34,14 @@ from rich.table import Table
 
 from .api import ApiServer
 from .census import CensusWorker, DeepScanWorker
-from .config import Config, EncoderPreference, TranscodeProfile, load_config, save_example_config
+from .config import (
+    Config,
+    EncoderPreference,
+    TranscodeProfile,
+    load_config,
+    lower_old_disk_reserve,
+    save_example_config,
+)
 from .database import ACTIVE_STATES, Database, Job, JobState, TERMINAL_STATES
 from .disk_budget import DiskBudget
 from .dispatcher import JobDispatcher
@@ -259,8 +266,8 @@ class Daemon:
         short_clips = self.db.requeue_short_clip_skips()
         if short_clips:
             logger.info(
-                f"requeued {short_clips} short clip(s) wrongly marked corrupt "
-                f"(output one frame or so shorter than the source)"
+                f"requeued {short_clips} file(s) wrongly marked corrupt "
+                f"(clip a frame short, or ffprobe timed out)"
             )
 
         audio = self.db.requeue_unretried_audio(self.config.watchdog.max_retries)
@@ -314,6 +321,18 @@ class Daemon:
 
         # Central job dispatcher feeds bounded queues consumed by workers
         self.dispatcher = JobDispatcher(self.config, self.db, self.stop_event)
+
+        # v8.6.1: once per machine, so going back to 1200 GB later sticks.
+        if not self.db.get_setting("disk_reserve_lowered"):
+            before = self.config.disk_budget.min_free_bytes
+            if lower_old_disk_reserve(self.config):
+                self.db.set_setting("disk_reserve_lowered", "1")
+            after = self.config.disk_budget.min_free_bytes
+            if after != before:
+                logger.info(
+                    f"disk reserve lowered from {before / 1e9:.0f} GB (old default) "
+                    f"to {after / 1e9:.0f} GB; change it in Settings"
+                )
 
         # Staging-disk budget. Disabled by default; flip config.disk_budget.enabled
         # to stall new downloads when near the cap.
@@ -895,6 +914,13 @@ class Daemon:
                            exc_info=True)
 
         if sys.platform == "win32":
+            # The helper below never worked on HEAVY7: Task Scheduler takes it
+            # down together with the task it belongs to, and each update left
+            # the daemon off until the 30-minute keepalive (log of 2026-12-07
+            # and 12-22). The keepalive runs outside, so have it knock every
+            # minute until the new version boots and sets it back to 30.
+            self._ensure_keepalive_task(every_min=1)
+
             task = self.config.updater.windows_task_name
             script = (
                 f"$p = Get-Process -Id {os.getpid()} -ErrorAction SilentlyContinue; "
@@ -938,7 +964,7 @@ class Daemon:
         logging.shutdown()
         os._exit(RESTART_EXIT_CODE)
 
-    def _ensure_keepalive_task(self) -> None:
+    def _ensure_keepalive_task(self, every_min: int = 30) -> None:
         """Register the Windows keepalive task that revives a dead daemon.
 
         A second scheduled task ("<task>Keepalive") runs every 30 min and
@@ -956,19 +982,19 @@ class Daemon:
         keepalive = f"{task}Keepalive"
         cmd = [
             "schtasks", "/Create", "/F",
-            "/SC", "MINUTE", "/MO", "30",
+            "/SC", "MINUTE", "/MO", str(every_min),
             "/TN", keepalive,
             "/TR", f'schtasks /Run /TN "{task}"',
         ]
         try:
             r = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=60,
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                 **SUBPROCESS_FLAGS,
             )
             if r.returncode == 0:
                 logger.info(
                     "keepalive task '%s' registered: revives the daemon "
-                    "within 30 min whenever it's down", keepalive,
+                    "within %d min whenever it's down", keepalive, every_min,
                 )
             else:
                 logger.warning(

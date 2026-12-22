@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any, Callable, Generator
 
 
 class JobState(str, Enum):
@@ -497,9 +497,16 @@ class Database:
         state: JobState = JobState.NEW,
         kind: str = "video",
         source_modified: datetime | None = None,
+        on_replaced: Callable[[int], None] | None = None,
     ) -> Job | None:
         """
         Create a new job (idempotent by path+rev).
+
+        Only one job per path may be active. When the file was re-exported
+        while its old revision still waited in line, that job is switched to
+        the new revision (`on_replaced(job_id)` lets the caller drop files
+        staged for the old one). Until v8.6.1 the new revision was silently
+        lost here, and the old job then parked in STABLE_WAIT for ever.
 
         `source_modified` is the file's real date (Dropbox client_modified);
         it orders the fast lane newest recording first.
@@ -527,7 +534,30 @@ class Database:
                     (dropbox_path, dropbox_rev),
                 )
                 row = cursor.fetchone()
-                return Job.from_row(row) if row else None
+                if row is not None:
+                    return Job.from_row(row)
+                waiting = [JobState.NEW.value, JobState.STABLE_WAIT.value,
+                           JobState.RETRY_WAIT.value]
+                row = conn.execute(
+                    "SELECT id FROM jobs WHERE dropbox_path = ? AND state IN (?, ?, ?) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (dropbox_path, *waiting),
+                ).fetchone()
+                if row is None:
+                    # Being worked on right now: its revision check parks it
+                    # and the scanner's parked-job pass picks it up.
+                    return None
+                job_id = row['id']
+                conn.execute(
+                    "UPDATE jobs SET dropbox_rev = ?, dropbox_size = ?, output_path = ?, "
+                    "state = ?, kind = ?, source_modified = ?, retry_count = 0, "
+                    "error_message = NULL, local_input_path = NULL, "
+                    "state_changed_at = datetime('now') WHERE id = ?",
+                    (dropbox_rev, dropbox_size, output_path, state.value, kind,
+                     sql_utc(source_modified), job_id),
+                )
+                if on_replaced is not None:
+                    on_replaced(job_id)
 
             # Fetch the created job
             cursor = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
@@ -648,7 +678,11 @@ class Database:
             ) + ")"
             params.extend(globs)
         if newest_first:
-            sql += (" ORDER BY COALESCE(source_modified, created_at) DESC,"
+            # Exports go last (see dispatcher.is_render): the LIMIT must not
+            # fill up with them while ISOs wait.
+            sql += (" ORDER BY (LOWER(dropbox_path) GLOB '*/render/*'"
+                    " OR LOWER(dropbox_path) GLOB '*/renders/*'),"
+                    " COALESCE(source_modified, created_at) DESC,"
                     " dropbox_path ASC LIMIT ?")
         else:
             sql += " ORDER BY created_at ASC LIMIT ?"
@@ -785,14 +819,15 @@ class Database:
             return cursor.rowcount
 
     def requeue_short_clip_skips(self) -> int:
-        """Put back clips marked corrupt only for being a frame or so short.
+        """Put back files marked corrupt for reasons that weren't theirs:
+        a clip a frame or so short, or ffprobe timing out on a busy machine.
 
         Until v8.6.0 the output could differ from the source by 1% of its
         duration with no minimum, so clips of a few seconds failed over a
         single frame. Same guards as requeue_priority_skips. Anything requeued
         here passes the current rule, so it can't come back for this reason.
         """
-        from .prober import was_short_clip_false_positive
+        from .prober import was_never_really_corrupt
 
         inactive = [s.value for s in TERMINAL_STATES] + [JobState.FAILED.value]
         with self.transaction() as conn:
@@ -800,7 +835,8 @@ class Database:
                 f"""
                 SELECT j.id, j.error_message FROM jobs j
                  WHERE j.state = ?
-                   AND j.error_message LIKE '%Duration mismatch%'
+                   AND (j.error_message LIKE '%Duration mismatch%'
+                        OR j.error_message LIKE 'Probe failed: ffprobe timeout%')
                    AND j.id = (SELECT MAX(id) FROM jobs x
                                 WHERE x.dropbox_path = j.dropbox_path)
                    AND NOT EXISTS (
@@ -812,7 +848,7 @@ class Database:
                 [JobState.SKIPPED_CORRUPT.value, *inactive],
             ).fetchall()
             ids = [r["id"] for r in rows
-                   if was_short_clip_false_positive(r["error_message"])]
+                   if was_never_really_corrupt(r["error_message"])]
             for job_id in ids:
                 conn.execute(
                     "UPDATE jobs SET state = ?, retry_count = 0, error_message = NULL, "
@@ -848,6 +884,56 @@ class Database:
                 [JobState.RETRY_WAIT.value, JobState.FAILED.value, max_retries, *inactive],
             )
             return cursor.rowcount
+
+    def requeue_revision(
+        self,
+        job_id: int,
+        rev: str,
+        size: int,
+        source_modified: datetime | None = None,
+    ) -> bool:
+        """Send a parked or skipped job back to NEW for the file as it is now.
+
+        False when another row already covers that revision; the job is then
+        closed as SKIPPED_ALREADY_EXISTS so it stops being looked at.
+        """
+        with self.transaction() as conn:
+            other = conn.execute(
+                "SELECT 1 FROM jobs WHERE id != ? AND dropbox_rev = ? AND dropbox_path = "
+                "(SELECT dropbox_path FROM jobs WHERE id = ?)",
+                (job_id, rev, job_id),
+            ).fetchone()
+            if other is not None:
+                conn.execute(
+                    "UPDATE jobs SET state = ?, error_message = ?, "
+                    "state_changed_at = datetime('now') WHERE id = ?",
+                    (JobState.SKIPPED_ALREADY_EXISTS.value,
+                     "a newer job covers this revision", job_id),
+                )
+                return False
+            conn.execute(
+                "UPDATE jobs SET state = ?, dropbox_rev = ?, dropbox_size = ?, "
+                "source_modified = COALESCE(?, source_modified), retry_count = 0, "
+                "error_message = NULL, local_input_path = NULL, "
+                "state_changed_at = datetime('now') WHERE id = ?",
+                (JobState.NEW.value, rev, size, sql_utc(source_modified), job_id),
+            )
+            return True
+
+    def corrupt_reasons(self) -> dict[str, int]:
+        """SKIPPED_CORRUPT jobs by kind of verdict (no names or paths)."""
+        rows = self._get_connection().execute(
+            """
+            SELECT CASE
+                     WHEN error_message LIKE '%Duration mismatch%' THEN 'output cut short'
+                     WHEN error_message LIKE 'Probe failed: ffprobe timeout%' THEN 'ffprobe timeout'
+                     WHEN error_message LIKE 'Probe failed:%' THEN 'unreadable file'
+                     ELSE 'other' END AS why, COUNT(*) AS n
+              FROM jobs WHERE state = ? GROUP BY why ORDER BY n DESC
+            """,
+            (JobState.SKIPPED_CORRUPT.value,),
+        ).fetchall()
+        return {r['why']: r['n'] for r in rows}
 
     def reset_failed_jobs(self, path_prefix: str | None = None) -> int:
         """

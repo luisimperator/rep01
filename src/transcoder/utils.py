@@ -419,3 +419,25 @@ def get_staging_paths(
     output_path = job_dir / f"output{ext}"
 
     return job_dir, input_path, output_path
+
+
+def network_link_mbps() -> int | None:
+    """Speed the fastest connected network card negotiated, in Mbps (Windows).
+
+    A gigabit card behind a bad cable or port silently falls back to 100 Mbps:
+    downloads on HEAVY7 sat at exactly 11 MB/s for days and went to 70 after a
+    reboot.
+    """
+    if sys.platform != "win32":
+        return None
+    script = ("(Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | "
+              "Measure-Object -Property Speed -Maximum).Maximum")
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, **SUBPROCESS_FLAGS,
+        )
+        return int(float((r.stdout or "").strip().replace(",", "."))) // 1_000_000 or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None

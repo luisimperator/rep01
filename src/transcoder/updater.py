@@ -404,7 +404,7 @@ def _run(
     argv: list[str], log_fn: Callable[[str], None], env: dict[str, str] | None = None,
 ) -> int:
     log_fn(f"+ {' '.join(argv)}")
-    proc = subprocess.run(argv, capture_output=True, text=True, env=env)
+    proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     if proc.stdout:
         log_fn(proc.stdout.rstrip())
     if proc.stderr:
