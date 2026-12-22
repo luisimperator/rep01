@@ -16,6 +16,17 @@ iwr https://raw.githubusercontent.com/luisimperator/rep01/main/bootstrap.ps1 -Us
 
 This installs under `%USERPROFILE%\HeavyDrops`, pulls Python 3.12 and Git via `winget` if missing, downloads FFmpeg, writes a `config.yaml` (you'll be prompted once for your Dropbox token), registers a scheduled task so the daemon auto-starts at logon and restarts on failure, and drops a **HeavyDrops** shortcut on the Desktop. The shortcut opens the dashboard at <http://127.0.0.1:9123/> in your default browser — queue status, bulk-scan progress, disk usage, and pause / scan-now / retry-failed buttons, refreshing every 3 seconds. Closing the browser does **not** stop the daemon.
 
+### When the repository is private
+
+The one-liners on this page download `bootstrap.ps1` without a login, so they answer 404 while the repo is private. Install Git (`winget install Git.Git`), then clone first; a GitHub login window opens once:
+
+```powershell
+git clone https://github.com/luisimperator/rep01.git "$env:USERPROFILE\HeavyDrops"
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\HeavyDrops\bootstrap.ps1"
+```
+
+Machines already installed keep updating themselves with `incidents.github_token` from `config.yaml` (v8.6.0 or later). The token must be able to read the code: scope `repo` on a classic token, or *Contents: read* on a fine-grained one. *Contents: read and write* also lets the machine publish its status to the `telemetry` branch.
+
 ### Editors' machines (night workers)
 
 To set up a shared/production machine (e.g. Heavy1-6) that should only chip in **overnight while idle** — pre-configured for NVIDIA NVENC, night mode (18:00–09:00, pausing the instant someone uses the PC), shared-Dropbox claim (so machines split the work with no duplicates), and a low disk footprint — set `HD_WORKER` first:
