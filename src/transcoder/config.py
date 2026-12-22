@@ -1179,12 +1179,12 @@ class Config(BaseModel):
         ge=0,
         le=512,
         description=(
-            "Range-download N MB from the head (and from the tail if the head "
-            "probe is inconclusive) before the full download, then run ffprobe "
-            "on the chunk to detect natively-encoded HEVC files. When detected, "
-            "the full download is short-circuited to SKIPPED_HEVC. Set 0 to "
-            "disable. 16 MB covers the typical MP4 moov atom for camera/Premiere "
-            "exports without burning bandwidth."
+            "Before downloading a video larger than twice this many MB, open "
+            "it on Dropbox (a few MB, wherever its index sits) and skip the "
+            "download when there is nothing to convert: already H.265, low "
+            "bitrate, transparent, or an image in a video container. Smaller "
+            "ones are downloaded and judged afterwards by the same rules. "
+            "Set 0 to disable."
         ),
     )
     download_rev_check_interval_mb: int = Field(

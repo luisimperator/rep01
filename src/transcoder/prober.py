@@ -40,7 +40,7 @@ class ProbeResult:
 
 
 def probe_video(
-    input_path: Path,
+    input_path: Path | str,
     ffprobe_path: str = "ffprobe",
     timeout: int = 180,
 ) -> ProbeResult:
@@ -48,7 +48,9 @@ def probe_video(
     Probe video file to get codec and format information.
 
     Args:
-        input_path: Path to video file.
+        input_path: Path to video file, or the URL of one (str). ffprobe
+            seeks inside a URL, so it reads a few MB however big the file is
+            and wherever its index sits.
         ffprobe_path: Path to ffprobe binary.
         timeout: Command timeout in seconds.
 
@@ -58,7 +60,8 @@ def probe_video(
     Raises:
         ProbeError: If probe fails.
     """
-    if not input_path.exists():
+    is_url = isinstance(input_path, str)
+    if not is_url and not input_path.exists():
         raise ProbeError(f"Input file not found: {input_path}")
 
     cmd = [
@@ -81,6 +84,9 @@ def probe_video(
 
         if result.returncode != 0:
             reason = (result.stderr or "").strip()
+            if is_url:
+                # A Dropbox link opens the file for anyone: never log it.
+                reason = reason.replace(input_path, "<file>")
             if not reason:
                 raise ProbeNotRun(f"ffprobe exited ({result.returncode}) without a reason")
             raise ProbeError(f"ffprobe failed: {reason[-300:]}")
@@ -88,7 +94,8 @@ def probe_video(
         data = json.loads(result.stdout)
 
     except subprocess.TimeoutExpired:
-        raise ProbeNotRun(f"ffprobe timeout after {timeout}s")
+        # "from None": the original exception carries the command, link included.
+        raise ProbeNotRun(f"ffprobe timeout after {timeout}s") from None
     except json.JSONDecodeError as e:
         raise ProbeError(f"Failed to parse ffprobe output: {e}")
     except FileNotFoundError:
@@ -384,55 +391,6 @@ def validate_output(
         )
 
     return (True, None)
-
-
-def probe_codec_from_file(
-    input_path: Path,
-    ffprobe_path: str = "ffprobe",
-    timeout: int = 30,
-) -> str | None:
-    """
-    Lightweight codec probe for possibly-partial files. Returns the lowercase
-    codec_name of the first video stream, or None when ffprobe can't read
-    enough of the file to decide. Never raises — callers fall back to a full
-    download when this returns None.
-    """
-    if not input_path.exists() or input_path.stat().st_size == 0:
-        return None
-
-    cmd = [
-        ffprobe_path,
-        "-v", "quiet",
-        "-print_format", "json",
-        "-select_streams", "v:0",
-        "-show_streams",
-        str(input_path),
-    ]
-    try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-            **SUBPROCESS_FLAGS,
-        )
-        if result.returncode != 0 or not result.stdout.strip():
-            return None
-        data = json.loads(result.stdout)
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError, OSError):
-        return None
-
-    for stream in data.get('streams', []):
-        if stream.get('codec_type') == 'video':
-            codec = stream.get('codec_name')
-            if codec:
-                return codec.lower()
-    return None
-
-
-HEVC_CODEC_NAMES = frozenset({'hevc', 'h265', 'hev1', 'hvc1'})
-
-
-def is_hevc_codec(codec_name: str | None) -> bool:
-    """True if the codec name (any case) identifies HEVC/H.265."""
-    return bool(codec_name) and codec_name.lower() in HEVC_CODEC_NAMES
 
 
 def get_video_info_string(video_info: VideoInfo) -> str:

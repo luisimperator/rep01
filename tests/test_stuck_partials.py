@@ -59,7 +59,7 @@ class TestReserveOnlyWhatIsMissing:
         w.disk_budget = MagicMock(enabled=True)
         w.disk_budget.wait_for_slot.return_value = False      # stop right there
         _partial(tmp_path, 7, 9 * GB)
-        job = SimpleNamespace(id=7, dropbox_path=f"{ROOT}/A/cam.mp4",
+        job = SimpleNamespace(id=7, dropbox_path=f"{ROOT}/A/cam.mp4", dropbox_rev="r1", kind="video",
                               dropbox_size=23 * GB)
         w.process_job(job)
         assert w.disk_budget.wait_for_slot.call_args[0][1] == 14 * GB
@@ -78,7 +78,7 @@ class TestReserveOnlyWhatIsMissing:
         w._progress_marker = None
         w.disk_budget = MagicMock(enabled=True)
         w.disk_budget.wait_for_slot.return_value = False
-        job = SimpleNamespace(id=8, dropbox_path=f"{ROOT}/A/cam.mp4",
+        job = SimpleNamespace(id=8, dropbox_path=f"{ROOT}/A/cam.mp4", dropbox_rev="r1", kind="video",
                               dropbox_size=23 * GB)
         w.process_job(job)
         assert w.disk_budget.wait_for_slot.call_args[0][1] == 23 * GB

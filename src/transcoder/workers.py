@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Callable
 
-from .database import Database, Job, JobState
+from .database import SEEN_BEFORE_DOWNLOAD, Database, Job, JobState
 from .disk_budget import DiskBudget
 from .dispatcher import JobDispatcher
 from .dropbox_client import (
@@ -32,7 +32,7 @@ from .ffmpeg_builder import FFmpegCommand, FFmpegCommandBuilder
 from .prober import ProbeError, ProbeNotRun, ProbeResult, frame_count, probe_video, validate_output
 from .scanner import Scanner
 from .progress import REGISTRY
-from .verify import make_successor_check, remote_has_alpha, without_alpha
+from .verify import make_successor_check, without_alpha
 from .utils import (
     SUBPROCESS_FLAGS,
     format_bytes,
@@ -160,12 +160,92 @@ class BaseWorker(threading.Thread):
 
         logger.info(f"Worker {self.name} stopped")
 
-    def _skip_alpha(self, job: Job) -> None:
-        logger.info(f"[{self.name}] Skipping (has transparency): {job.dropbox_path}")
+    def _skip_alpha(self, job: Job, note: str = "") -> None:
+        logger.info(f"[{self.name}] Skipping (has transparency): {job.dropbox_path}{note}")
         self.db.update_job_state(
             job.id, JobState.SKIPPED_EXCLUDED,
-            error_message="has transparency (alpha) — never transcoded",
+            error_message=f"has transparency (alpha) — never transcoded{note}",
         )
+
+    def _skip_without_encoding(self, job: Job, probe: ProbeResult, note: str = "") -> bool:
+        """Close the job when its video should be left as it is. True = closed.
+
+        One set of rules for both moments: before the download, with the file
+        opened on Dropbox (`note` says so), and after it, for whatever could
+        not be read from there. The caller cleans up the staging.
+        """
+        vi = probe.video_info
+
+        # Source is actually an image codec wrapped in a movie container (PNG /
+        # MJPEG / etc — common for After Effects motion graphics templates
+        # exported as .mov). They tend to fail with gbr/rgb24 colorspaces the
+        # encoders don't understand, and even if they didn't, transcoding 2s
+        # of a logo to H.265 makes no sense.
+        from .utils import is_image_codec
+        if is_image_codec(vi.codec_name):
+            logger.info(
+                f"[{self.name}] Skipping (image codec wrapped in container): "
+                f"{job.dropbox_path} — codec={vi.codec_name}{note}"
+            )
+            self.db.update_job_state(
+                job.id, JobState.SKIPPED_EXCLUDED,
+                input_codec=vi.codec_name,
+                error_message=f"image codec '{vi.codec_name}' is not real video{note}",
+            )
+            return True
+
+        # Our H.265 can't hold transparency: converting would only make a copy
+        # that must never take the original's place.
+        if path_is_alpha_mov(job.dropbox_path) or pix_fmt_has_alpha(vi.pix_fmt):
+            self._skip_alpha(job, note)
+            return True
+
+        # R1: Skip if already HEVC
+        if probe.is_hevc:
+            logger.info(f"[{self.name}] Skipping (already HEVC): {job.dropbox_path}{note}")
+            self.db.update_job_state(
+                job.id,
+                JobState.SKIPPED_HEVC,
+                input_codec=vi.codec_name,
+                error_message=f"already H.265{note}" if note else None,
+            )
+            return True
+
+        # Input bitrate already low (YouTube / streaming-grade H.264).
+        # Re-encoding 5 Mbps 1080p to HEVC at our CQ either bloats the file or
+        # burns compute for trivial savings — neither helpful. Threshold scales
+        # with resolution so 4K and 1080p use the same knob.
+        threshold_mbps_per_mp = float(getattr(
+            self.config, "low_bitrate_skip_mbps_per_megapixel", 0.0
+        ))
+        # Fast-lane folders are exempt: every ISO needs its h265/<name> for
+        # the auto-edit timeline, even a low-bitrate one. HEVC sources are
+        # still skipped above.
+        if threshold_mbps_per_mp > 0 and not self.config.is_priority_path(job.dropbox_path):
+            megapixels = (vi.width * vi.height) / 1_000_000.0
+            input_mbps = (vi.bitrate_kbps or 0) / 1000.0
+            if megapixels > 0 and input_mbps > 0:
+                bpmp = input_mbps / megapixels
+                if bpmp < threshold_mbps_per_mp:
+                    threshold_mbps = threshold_mbps_per_mp * megapixels
+                    logger.info(
+                        f"[{self.name}] Skipping (low bitrate): "
+                        f"{job.dropbox_path} — input {input_mbps:.1f} Mbps "
+                        f"at {vi.width}x{vi.height} ({bpmp:.2f} Mbps/MP) "
+                        f"is below threshold {threshold_mbps:.1f} Mbps "
+                        f"({threshold_mbps_per_mp} Mbps/MP). Re-transcoding "
+                        f"would not save space.{note}"
+                    )
+                    self.db.update_job_state(
+                        job.id,
+                        JobState.SKIPPED_LOW_BITRATE,
+                        input_codec=vi.codec_name,
+                        input_bitrate_kbps=vi.bitrate_kbps,
+                        error_message=f"low bitrate{note}" if note else None,
+                    )
+                    return True
+
+        return False
 
     def _refresh(self, job: Job) -> Job | None:
         """The job as it is in the database now, or None if this stage has
@@ -320,15 +400,10 @@ class DownloadWorker(BaseWorker):
             return
 
         # Keyed cameras and graphics with a transparent background. The folder
-        # name settles most of them; any other .mov is opened on Dropbox first,
-        # which is far cheaper than downloading several GB to find out.
-        if job.dropbox_path.lower().endswith(".mov") and remote_has_alpha(
-            self.dropbox, self.config.ffprobe_path, job.dropbox_path,
-        ):
+        # name settles most of them; _nothing_to_convert sees the others.
+        if path_is_alpha_mov(job.dropbox_path):
             self._skip_alpha(job)
-            shutil.rmtree(
-                Path(self.config.local_staging_dir) / f"job_{job.id}", ignore_errors=True,
-            )
+            self._drop_staging(job)
             return
 
         # Cross-machine claim: when several machines share one Dropbox pool,
@@ -397,6 +472,9 @@ class DownloadWorker(BaseWorker):
             need = None
 
         try:
+            # Before the disk wait: a video with nothing to convert needs no room.
+            if self._nothing_to_convert(job):
+                return
             if need is not None:
                 priority = self.dispatcher.job_is_priority(job)
                 granted = self.disk_budget.wait_for_slot(
@@ -507,8 +585,7 @@ class DownloadWorker(BaseWorker):
         """Download file for job."""
         # Convoy mode: register so the dispatcher can elect a leader and
         # throttle the rest when transcode_q is empty (see should_throttle_download).
-        # Wrapped around the entire download body — preflight, partial, and
-        # full transfers all consume bandwidth.
+        # Wrapped around the entire download body.
         self.dispatcher.register_download_active(self.name, job.id)
         try:
             self._download_job_inner(job)
@@ -594,13 +671,6 @@ class DownloadWorker(BaseWorker):
                 except OSError:
                     pass
 
-        # Preflight HEVC probe: range-download a few MB and run ffprobe on
-        # the chunk so we never download a 100 GB file just to discover it's
-        # already H.265. Returns True (= early-exit) when the file was
-        # detected as HEVC and the job has been marked SKIPPED_HEVC.
-        if self._preflight_hevc_check(job, job_dir):
-            return
-
         try:
             # Download with rev check
             self.dropbox.download_file_with_rev_check(
@@ -657,110 +727,56 @@ class DownloadWorker(BaseWorker):
                 )
             raise
 
-    def _preflight_hevc_check(self, job: Job, job_dir: Path) -> bool:
+    def _nothing_to_convert(self, job: Job) -> bool:
+        """Open the video on Dropbox, before downloading it, and close the job
+        when there is nothing to convert. True = closed.
+
+        ffprobe reads the file's index through a temporary link, a few MB
+        however big the file is. The check it replaces (until v8.7.0) pulled 16
+        MB from each end and probed the pieces: a video with its index at the
+        end, as cameras, iPhones and most exports write it, can't be read from
+        a loose piece, so H.265 files were downloaded whole.
+
+        When the video can't be read from here, it is downloaded and judged
+        afterwards by the same rules.
         """
-        Detect natively-encoded H.265 files via a partial download + ffprobe
-        BEFORE pulling the whole file. Marks the job SKIPPED_HEVC and tears
-        down the staging dir on a hit so a 100 GB native-HEVC clip costs ~32
-        MB instead of 100 GB.
-
-        Strategy: try the head first (faststart MP4s have moov at start),
-        fall back to the tail (camera/Premiere exports often have moov at
-        end). Both probes use the chunk size from
-        config.preflight_hevc_probe_mb. Returns True when the job was
-        short-circuited.
-
-        Inconclusive probes (ffprobe couldn't find the codec in either
-        chunk) fall through to the normal full download — better to spend
-        the bandwidth than mis-skip an H.264 file.
-        """
-        from .prober import is_hevc_codec, probe_codec_from_file
-
-        probe_mb = int(getattr(self.config, 'preflight_hevc_probe_mb', 0) or 0)
-        if probe_mb <= 0:
+        probe_mb = int(getattr(self.config, "preflight_hevc_probe_mb", 0) or 0)
+        key = (job.id, job.dropbox_rev)
+        if (
+            probe_mb <= 0
+            or job.kind == "audio"
+            # Opening a small one costs about as much as downloading it.
+            or int(job.dropbox_size or 0) <= 2 * probe_mb * 1024 * 1024
+            or key in self.dispatcher.checked_before_download
+        ):
             return False
-
-        chunk_bytes = probe_mb * 1024 * 1024
-        file_size = int(job.dropbox_size or 0)
-        # If the whole file is smaller than two probe chunks the round-trip
-        # cost outweighs the bandwidth saved. Just download it normally.
-        if file_size and file_size <= chunk_bytes * 2:
-            return False
-
-        head_path = job_dir / "preflight-head.tmp"
-        tail_path = job_dir / "preflight-tail.tmp"
-        detected: str | None = None
-
         try:
-            try:
-                self.dropbox.download_partial(
-                    job.dropbox_path, head_path, 0, chunk_bytes,
-                )
-                detected = probe_codec_from_file(head_path, self.config.ffprobe_path)
-            except DropboxNotFoundError:
-                # Source is gone — don't waste the tail probe + full download
-                # on the same 404. process_job terminal-skips the job.
-                raise
-            except Exception as e:
-                logger.debug(f"[{self.name}] preflight head probe error: {e}")
-
-            if not detected and file_size:
-                tail_start = max(0, file_size - chunk_bytes)
-                try:
-                    self.dropbox.download_partial(
-                        job.dropbox_path, tail_path, tail_start, chunk_bytes,
-                    )
-                    detected = probe_codec_from_file(tail_path, self.config.ffprobe_path)
-                except DropboxNotFoundError:
-                    raise
-                except Exception as e:
-                    logger.debug(f"[{self.name}] preflight tail probe error: {e}")
-
-            if not detected:
-                logger.debug(
-                    f"[{self.name}] preflight inconclusive for "
-                    f"{job.dropbox_path}; proceeding with full download"
-                )
-                return False
-
-            if not is_hevc_codec(detected):
-                logger.debug(
-                    f"[{self.name}] preflight detected {detected} (not HEVC); "
-                    f"full download next"
-                )
-                return False
-
-            saved = max(0, file_size - chunk_bytes * 2)
+            url = self.dropbox.get_temporary_link(job.dropbox_path)
+            if url is None:
+                raise DropboxNotFoundError(job.dropbox_path)
+            probe = probe_video(url, self.config.ffprobe_path, timeout=60)
+        except DropboxNotFoundError:
+            raise
+        except Exception as e:
             logger.info(
-                f"[{self.name}] Preflight detected HEVC ({detected}) for "
-                f"{job.dropbox_path} — skipping full download "
-                f"(~{format_bytes(saved)} saved)"
+                f"[{self.name}] Could not read {job.dropbox_path} before the "
+                f"download, downloading it anyway ({type(e).__name__}: {e})"
             )
-            self.db.update_job_state(
-                job.id,
-                JobState.SKIPPED_HEVC,
-                input_codec=detected,
-            )
-            if self.disk_budget is not None:
-                self.disk_budget.release(job.id)
-            # Tear down the staging dir we created — there's nothing to
-            # transcode. Safe-guard the rmtree behind the job_ prefix so a
-            # mis-typed path can never wipe something else.
-            if job_dir.exists() and job_dir.name.startswith('job_'):
-                try:
-                    shutil.rmtree(job_dir)
-                except Exception as e:
-                    logger.warning(
-                        f"[{self.name}] failed to clean preflight staging: {e}"
-                    )
-            return True
+            return False
         finally:
-            for p in (head_path, tail_path):
-                try:
-                    if p.exists():
-                        p.unlink()
-                except OSError:
-                    pass
+            # The watchdog's stall clock measures the download, not this.
+            self._progress_marker = (job.id, -1, time.monotonic())
+        if self._skip_without_encoding(job, probe, note=SEEN_BEFORE_DOWNLOAD):
+            self._drop_staging(job)
+            return True
+        self.dispatcher.checked_before_download.add(key)
+        return False
+
+    def _drop_staging(self, job: Job) -> None:
+        """Remove what an interrupted download of this job left on disk."""
+        shutil.rmtree(
+            Path(self.config.local_staging_dir) / f"job_{job.id}", ignore_errors=True,
+        )
 
     def _make_progress_callback(
         self,
@@ -1014,79 +1030,9 @@ class TranscodeWorker(BaseWorker):
         except ProbeError as e:
             raise ValueError(f"Probe failed: {e}")
 
-        # Skip when source is actually an image codec wrapped in a movie
-        # container (PNG / MJPEG / etc — common for After Effects motion
-        # graphics templates exported as .mov). They tend to fail with
-        # gbr/rgb24 colorspaces the encoders don't understand, and even
-        # if they didn't, transcoding 2s of a logo to H.265 makes no sense.
-        from .utils import is_image_codec
-        if is_image_codec(probe_result.video_info.codec_name):
-            logger.info(
-                f"[{self.name}] Skipping (image codec wrapped in container): "
-                f"{job.dropbox_path} — codec={probe_result.video_info.codec_name}"
-            )
-            self.db.update_job_state(
-                job.id, JobState.SKIPPED_EXCLUDED,
-                input_codec=probe_result.video_info.codec_name,
-                error_message=f"image codec '{probe_result.video_info.codec_name}' is not real video",
-            )
+        if self._skip_without_encoding(job, probe_result):
             self._cleanup_staging(job)
             return
-
-        # Our H.265 can't hold transparency: converting would only make a copy
-        # that must never take the original's place.
-        if (path_is_alpha_mov(job.dropbox_path)
-                or pix_fmt_has_alpha(probe_result.video_info.pix_fmt)):
-            self._skip_alpha(job)
-            self._cleanup_staging(job)
-            return
-
-        # R1: Skip if already HEVC
-        if probe_result.is_hevc:
-            logger.info(f"[{self.name}] Skipping (already HEVC): {job.dropbox_path}")
-            self.db.update_job_state(
-                job.id,
-                JobState.SKIPPED_HEVC,
-                input_codec=probe_result.video_info.codec_name,
-            )
-            # Clean up staging
-            self._cleanup_staging(job)
-            return
-
-        # Skip when input bitrate is already low (YouTube / streaming-grade
-        # H.264). Re-encoding 5 Mbps 1080p to HEVC at our CQ either bloats
-        # the file or burns compute for trivial savings — neither helpful.
-        # Threshold scales with resolution so 4K and 1080p use the same knob.
-        threshold_mbps_per_mp = float(getattr(
-            self.config, "low_bitrate_skip_mbps_per_megapixel", 0.0
-        ))
-        # Fast-lane folders are exempt: every ISO needs its h265/<name> for
-        # the auto-edit timeline, even a low-bitrate one. HEVC sources are
-        # still skipped above.
-        if threshold_mbps_per_mp > 0 and not self.config.is_priority_path(job.dropbox_path):
-            vi = probe_result.video_info
-            megapixels = (vi.width * vi.height) / 1_000_000.0
-            input_mbps = (vi.bitrate_kbps or 0) / 1000.0
-            if megapixels > 0 and input_mbps > 0:
-                bpmp = input_mbps / megapixels
-                if bpmp < threshold_mbps_per_mp:
-                    threshold_mbps = threshold_mbps_per_mp * megapixels
-                    logger.info(
-                        f"[{self.name}] Skipping (low bitrate): "
-                        f"{job.dropbox_path} — input {input_mbps:.1f} Mbps "
-                        f"at {vi.width}x{vi.height} ({bpmp:.2f} Mbps/MP) "
-                        f"is below threshold {threshold_mbps:.1f} Mbps "
-                        f"({threshold_mbps_per_mp} Mbps/MP). Re-transcoding "
-                        f"would not save space."
-                    )
-                    self.db.update_job_state(
-                        job.id,
-                        JobState.SKIPPED_LOW_BITRATE,
-                        input_codec=vi.codec_name,
-                        input_bitrate_kbps=vi.bitrate_kbps,
-                    )
-                    self._cleanup_staging(job)
-                    return
 
         # Select encoder
         encoder = self.encoder or select_best_encoder(self.config, verify=False)

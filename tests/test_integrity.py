@@ -193,7 +193,6 @@ class TestDownloadHash:
         """_download_job_inner with a complete partial already on disk."""
         w = _worker(DownloadWorker, "downloader-0")
         w.config.local_staging_dir = tmp_path
-        w._preflight_hevc_check = lambda *a: False
         w._make_progress_callback = lambda job: None
         w.scanner = MagicMock()
         d = tmp_path / "job_1"
@@ -271,7 +270,7 @@ def cdn(tmp_path):
             pass
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
     dbx = MagicMock()
     dbx.get_temporary_link.side_effect = (
         lambda path: f"http://127.0.0.1:{srv.server_port}/{Path(path).name}")

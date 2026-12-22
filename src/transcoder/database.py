@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Generator
 
 
+# Ends the message of a job closed with the video still on Dropbox.
+SEEN_BEFORE_DOWNLOAD = " (seen before downloading)"
+
+
 class JobState(str, Enum):
     """Job state machine states."""
     NEW = "NEW"
@@ -966,6 +970,18 @@ class Database:
             out[f"{kind} converted"] += 1
             out[f"{kind} swapped"] += "/h265/" not in (r['output_path'] or "").lower()
         return out
+
+    def spared_downloads(self) -> dict[str, tuple[int, int]]:
+        """Videos with nothing to convert that were found out before the
+        download: {kind: (how many, bytes not downloaded)}. Counts only."""
+        rows = self._get_connection().execute(
+            "SELECT state, COUNT(*) AS n, COALESCE(SUM(dropbox_size), 0) AS bytes "
+            "FROM jobs WHERE error_message LIKE '%' || ? GROUP BY state",
+            (SEEN_BEFORE_DOWNLOAD,),
+        ).fetchall()
+        kinds = {JobState.SKIPPED_HEVC.value: "already H.265",
+                 JobState.SKIPPED_LOW_BITRATE.value: "low bitrate"}
+        return {kinds.get(r["state"], "transparent or image"): (r["n"], r["bytes"]) for r in rows}
 
     def corrupt_reasons(self) -> dict[str, int]:
         """SKIPPED_CORRUPT jobs by kind of verdict (no names or paths)."""
