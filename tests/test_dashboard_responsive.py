@@ -9,6 +9,7 @@ forever. Two causes, both pinned here:
   2. /api/log read the whole, never-rotated transcoder.log on every poll.
 """
 import logging
+import re
 import sys
 import threading
 import time
@@ -204,7 +205,9 @@ class TestSlowStatusIsLogged:
         with caplog.at_level(logging.WARNING, logger=api_mod.logger.name):
             api_mod._status_payload(a)
         msg = " ".join(r.getMessage() for r in caplog.records)
-        assert "/api/status took" in msg and "db_stats=0.2" in msg
+        # At least the 0.2s it slept; a busy CI machine may take longer.
+        took = re.search(r"/api/status took .*db_stats=([\d.]+)s", msg)
+        assert took and float(took[1]) >= 0.2
 
 
 class TestVersionSync:
