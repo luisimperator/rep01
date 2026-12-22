@@ -34,7 +34,14 @@ from rich.table import Table
 
 from .api import ApiServer
 from .census import CensusWorker, DeepScanWorker
-from .config import Config, EncoderPreference, TranscodeProfile, load_config, save_example_config
+from .config import (
+    Config,
+    EncoderPreference,
+    TranscodeProfile,
+    load_config,
+    lower_old_disk_reserve,
+    save_example_config,
+)
 from .database import ACTIVE_STATES, Database, Job, JobState, TERMINAL_STATES
 from .disk_budget import DiskBudget
 from .dispatcher import JobDispatcher
@@ -314,6 +321,18 @@ class Daemon:
 
         # Central job dispatcher feeds bounded queues consumed by workers
         self.dispatcher = JobDispatcher(self.config, self.db, self.stop_event)
+
+        # v8.6.1: once per machine, so going back to 1200 GB later sticks.
+        if not self.db.get_setting("disk_reserve_lowered"):
+            before = self.config.disk_budget.min_free_bytes
+            if lower_old_disk_reserve(self.config):
+                self.db.set_setting("disk_reserve_lowered", "1")
+            after = self.config.disk_budget.min_free_bytes
+            if after != before:
+                logger.info(
+                    f"disk reserve lowered from {before / 1e9:.0f} GB (old default) "
+                    f"to {after / 1e9:.0f} GB; change it in Settings"
+                )
 
         # Staging-disk budget. Disabled by default; flip config.disk_budget.enabled
         # to stall new downloads when near the cap.
