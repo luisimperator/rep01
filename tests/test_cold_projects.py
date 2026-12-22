@@ -288,7 +288,7 @@ class TestNoFloorsInFastLane:
         threading.Thread.__init__(w, name="transcoder-0", daemon=True)
         w.config, w.db, w.encoder = cfg, MagicMock(), None
         w._cleanup_staging = MagicMock()
-        vi = SimpleNamespace(codec_name=codec, width=1920, height=1080, bitrate_kbps=500)
+        vi = SimpleNamespace(pix_fmt="yuv420p", codec_name=codec, width=1920, height=1080, bitrate_kbps=500)
         monkeypatch.setattr(wk, "probe_video", lambda *a, **k: SimpleNamespace(
             video_info=vi, is_hevc=(codec == "hevc")))
         monkeypatch.setattr(wk, "select_best_encoder",

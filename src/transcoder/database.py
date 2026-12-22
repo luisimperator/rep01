@@ -945,6 +945,28 @@ class Database:
         ).fetchall()
         return [r['id'] for r in rows]
 
+    def alpha_history(self) -> dict[str, int]:
+        """Transparent .mov files converted before v8.6.2 knew better, and how
+        many of those took the original's place. Counts only."""
+        from .utils import path_is_alpha_mov
+        rows = self._get_connection().execute(
+            "SELECT dropbox_path, output_path, input_codec FROM jobs "
+            "WHERE state = ? AND LOWER(dropbox_path) LIKE '%.mov' "
+            "AND (LOWER(dropbox_path) LIKE '%alpha%' "
+            "     OR input_codec IN ('prores', 'qtrle', 'cfhd', 'hap', 'dnxhd'))",
+            (JobState.DONE.value,),
+        ).fetchall()
+        out = {"alpha converted": 0, "alpha swapped": 0,
+               "other master .mov converted": 0, "other master .mov swapped": 0}
+        for r in rows:
+            named = path_is_alpha_mov(r['dropbox_path'])
+            if not named and r['input_codec'] in (None, '', 'h264'):
+                continue
+            kind = "alpha" if named else "other master .mov"
+            out[f"{kind} converted"] += 1
+            out[f"{kind} swapped"] += "/h265/" not in (r['output_path'] or "").lower()
+        return out
+
     def corrupt_reasons(self) -> dict[str, int]:
         """SKIPPED_CORRUPT jobs by kind of verdict (no names or paths)."""
         rows = self._get_connection().execute(

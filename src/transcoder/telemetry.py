@@ -199,6 +199,11 @@ class StatusPublisher(threading.Thread):
                              + ", ".join(f"`{k}={v}`" for k, v in sorted(tally.items())))
         except Exception:
             pass
+        try:
+            lines.append("- transparent and master .mov, past conversions: "
+                         + ", ".join(f"`{k}={v}`" for k, v in self.db.alpha_history().items()))
+        except Exception:
+            pass
         lines.extend(self._staging_lines())
         lines.extend(self._worker_lines())
         lines.extend(self._update_lines())

@@ -52,7 +52,7 @@ from .utils import (
     proxies_folder_root,
 )
 
-from .verify import make_successor_check
+from .verify import make_successor_check, without_alpha
 
 if TYPE_CHECKING:
     from .config import Config
@@ -329,10 +329,15 @@ def _swap_block_reason(config, db, dropbox, parent, min_age, cache) -> str | Non
 def _swap_folder(config, db, dropbox, parent, slots, res: ColdSweepResult) -> None:
     v_pairs, a_pairs = slots["video"], slots["audio"]
     done = {"video": 0, "audio": 0}
+    wanted = dict(done)
     for layout, pairs, label in (
         (VIDEO_LAYOUT, v_pairs, "video"),
         (AUDIO_LAYOUT, a_pairs, "audio"),
     ):
+        # Left out of the count below too, so one transparent file doesn't keep
+        # the folder's other backups for ever.
+        pairs = without_alpha(dropbox, config.ffprobe_path, pairs)
+        wanted[label] = len(pairs)
         for pair in pairs:
             try:
                 new_path = reorganize_pair(
@@ -362,13 +367,13 @@ def _swap_folder(config, db, dropbox, parent, slots, res: ColdSweepResult) -> No
     # (same safety as the live pipeline). Delays unchanged.
     base = parent.rstrip('/') if parent else ''
     check = make_successor_check(dropbox, config.ffprobe_path)
-    if v_pairs and done["video"] == len(v_pairs):
+    if done["video"] and done["video"] == wanted["video"]:
         delay = config.legacy_reorganize_delete_h264_after_seconds
         if delay > 0:
             schedule_h264_delete(dropbox, base + '/h264', delay,
                                  successor_resolver=_video_successor_name,
                                  successor_check=check)
-    if a_pairs and done["audio"] == len(a_pairs):
+    if done["audio"] and done["audio"] == wanted["audio"]:
         delay = config.legacy_reorganize_delete_wav_after_seconds
         if delay > 0:
             schedule_h264_delete(dropbox, base + '/wav', delay,

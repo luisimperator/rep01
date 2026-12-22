@@ -1463,7 +1463,7 @@ def _reorganize_run(api: ApiServer, body: dict) -> dict:
         reorganize_pair,
         schedule_h264_delete,
     )
-    from .verify import make_successor_check
+    from .verify import make_successor_check, without_alpha
 
     with api._reorganize_lock:
         if api._reorganize_run is not None and not api._reorganize_run.finished:
@@ -1515,7 +1515,7 @@ def _reorganize_run(api: ApiServer, body: dict) -> dict:
             )
 
             for parent, slots in ready_parents:
-                v_pairs = slots["video"]
+                v_pairs = without_alpha(dropbox, cfg.ffprobe_path, slots["video"])
                 a_pairs = slots["audio"]
                 total_in_folder = len(v_pairs) + len(a_pairs)
                 run.push(
