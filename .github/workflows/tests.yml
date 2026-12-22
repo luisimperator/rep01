@@ -30,8 +30,9 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Install package
-        run: python -m pip install -q -e . pytest requests
+        run: python -m pip install -q -e . pytest pytest-timeout requests
       - name: Version numbers in sync
         run: python sync_version.py --check
       - name: Run tests
-        run: python -m pytest -q
+        # Um teste travado se identifica em 1 minuto, em vez de segurar tudo.
+        run: python -m pytest -q --timeout 60
